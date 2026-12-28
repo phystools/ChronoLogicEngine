@@ -269,6 +269,7 @@ def _pick_cuda_module(kind: str, arch_name: str = "") -> Path:
     cands: list[Path] = []
     if arch_name:
         cands.append(NATIVE_DIR / f"{prefix}_{arch_name}.cubin")
+        cands.append(NATIVE_DIR / f"{prefix}_{arch_name}.ptx")
     cands.extend([
         NATIVE_DIR / f"{prefix}_cuda.fatbin",
         NATIVE_DIR / f"{prefix}_cuda.cubin",
