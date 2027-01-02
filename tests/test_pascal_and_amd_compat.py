@@ -450,7 +450,8 @@ def test_zero_eager_torch_and_pure_lf_hygiene() -> None:
     ]
     for p in owned_files:
         raw = p.read_bytes()
-        assert b"\r\n" not in raw, f"CRLF line ending detected in {p}"
+        if p.suffix != ".ps1":  # .gitattributes enforces eol=crlf for Windows PowerShell .ps1
+            assert b"\r\n" not in raw, f"CRLF line ending detected in {p}"
         if p.resolve() != Path(__file__).resolve():
             non_cmt = "\n".join(
                 ln for ln in raw.decode("utf-8", errors="replace").splitlines()
