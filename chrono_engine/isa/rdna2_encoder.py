@@ -526,6 +526,22 @@ class Rdna2Assembler:
     def v_max_f32(self, vdst: int, src0: int, vsrc1: int, literal: int | None = None) -> None:
         self._vop2(16, vdst, src0, vsrc1, literal)
 
+    def v_min_i32(self, vdst: int, src0: int, vsrc1: int, literal: int | None = None) -> None:
+        """Signed 32-bit integer minimum (`v_min_i32_e32`, VOP2 op `0x11` = 17, verified on gfx1032)."""
+        self._vop2(17, vdst, src0, vsrc1, literal)
+
+    def v_max_i32(self, vdst: int, src0: int, vsrc1: int, literal: int | None = None) -> None:
+        """Signed 32-bit integer maximum (`v_max_i32_e32`, VOP2 op `0x12` = 18, verified on gfx1032)."""
+        self._vop2(18, vdst, src0, vsrc1, literal)
+
+    def v_min_u32(self, vdst: int, src0: int, vsrc1: int, literal: int | None = None) -> None:
+        """Unsigned 32-bit integer minimum (`v_min_u32_e32`, VOP2 op `0x13` = 19, verified on gfx1032)."""
+        self._vop2(19, vdst, src0, vsrc1, literal)
+
+    def v_max_u32(self, vdst: int, src0: int, vsrc1: int, literal: int | None = None) -> None:
+        """Unsigned 32-bit integer maximum (`v_max_u32_e32`, VOP2 op `0x14` = 20, verified on gfx1032)."""
+        self._vop2(20, vdst, src0, vsrc1, literal)
+
     def v_lshrrev_b32(self, vdst: int, src0: int, vsrc1: int, literal: int | None = None) -> None:
         self._vop2(22, vdst, src0, vsrc1, literal)
 
@@ -745,6 +761,34 @@ class Rdna2Assembler:
     ) -> None:
         """Hardware 32-bit CAS (`v[pair]=new_val, v[pair+1]=expected`; returns actual old in `vdst`)."""
         self._global_mem(49, vaddr_pair, vdst=vdst, vdata=vpair_new_exp, offset=offset, glc=1)
+
+    def global_atomic_smin(
+        self, vaddr_pair: int, vdata: int, vdst: int | None = None, offset: int = 0
+    ) -> None:
+        """Hardware 32-bit signed global atomic min (`global_atomic_smin`, op `0x35`; `glc=1` if `vdst` set)."""
+        glc = 1 if vdst is not None else 0
+        self._global_mem(0x35, vaddr_pair, vdst=(vdst or 0), vdata=vdata, offset=offset, glc=glc)
+
+    def global_atomic_umin(
+        self, vaddr_pair: int, vdata: int, vdst: int | None = None, offset: int = 0
+    ) -> None:
+        """Hardware 32-bit unsigned global atomic min (`global_atomic_umin`, op `0x36`; `glc=1` if `vdst` set)."""
+        glc = 1 if vdst is not None else 0
+        self._global_mem(0x36, vaddr_pair, vdst=(vdst or 0), vdata=vdata, offset=offset, glc=glc)
+
+    def global_atomic_smax(
+        self, vaddr_pair: int, vdata: int, vdst: int | None = None, offset: int = 0
+    ) -> None:
+        """Hardware 32-bit signed global atomic max (`global_atomic_smax`, op `0x37`; `glc=1` if `vdst` set)."""
+        glc = 1 if vdst is not None else 0
+        self._global_mem(0x37, vaddr_pair, vdst=(vdst or 0), vdata=vdata, offset=offset, glc=glc)
+
+    def global_atomic_umax(
+        self, vaddr_pair: int, vdata: int, vdst: int | None = None, offset: int = 0
+    ) -> None:
+        """Hardware 32-bit unsigned global atomic max (`global_atomic_umax`, op `0x38`; `glc=1` if `vdst` set)."""
+        glc = 1 if vdst is not None else 0
+        self._global_mem(0x38, vaddr_pair, vdst=(vdst or 0), vdata=vdata, offset=offset, glc=glc)
 
     def global_load_dwordx2(self, vdst_pair: int, vaddr_pair: int, offset: int = 0) -> None:
         self._global_mem(13, vaddr_pair, vdst=vdst_pair, offset=offset)

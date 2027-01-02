@@ -2,7 +2,7 @@
 """Static Cross-Backend Kernel ABI, Line-Ending, Metal-Safety & Hygiene Auditor for ChronoLogic Engine.
 
 Runs on CPU-only CI in < 0.1 s with zero GPU requirement:
-  1. Verifies exact CUDA/ROCm <-> Apple Metal kernel symbol parity (40/40 pure compute kernels).
+  1. Verifies exact CUDA/ROCm <-> Apple Metal kernel symbol parity (42/42 pure compute kernels).
   2. Verifies every Metal kernel has a registered ABI signature in `metal_backend.mm`.
   3. Verifies zero C++ lambdas and zero `double` types in `.metal` sources.
   4. Verifies pure LF (`\\n`) line endings across all native/shell sources.
@@ -55,8 +55,8 @@ def main() -> int:
     print(f"[AUDIT] Metal kernels     : {len(mtl_k)}")
     print(f"[AUDIT] Metal ABI specs   : {len(abi_k)}")
 
-    if len(gpu_k) < 37:
-        errors.append(f"Expected >= 37 pure compute kernels, found {len(gpu_k)}")
+    if len(gpu_k) < 42:
+        errors.append(f"Expected >= 42 pure compute kernels, found {len(gpu_k)}")
     if gpu_k != mtl_k:
         errors.append(f"GPU/Metal mismatch! missing={sorted(gpu_k - mtl_k)}, extra={sorted(mtl_k - gpu_k)}")
     missing_abi = sorted(mtl_k - abi_k)

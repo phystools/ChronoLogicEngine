@@ -10,7 +10,7 @@ when an NVIDIA toolchain/GPU is available):
        - pow2 and non-pow2 shapes including ViT (`M=197, K=768, N=3072`),
          odd-K (`K=45`), tail-K (`K=24`), small `K=16`, odd `N=13`
        - targets: `sm_80`, `sm_86`, `sm_89`, `sm_90`, `sm_100`, `sm_120`
-       - `sm_75` gating (`ValueError`)
+       - `sm_60`/`sm_61` (Pascal) & `sm_75` gating (`ValueError`)
        - L2 group CTA swizzle (`group_m=1, 4, 8`)
        - predicate-free K-loop when `K % 16 == 0`
        - fused epilogues: bias, residual, `silu`, `gelu`, `relu`, combined
@@ -19,7 +19,8 @@ when an NVIDIA toolchain/GPU is available):
        - dtypes: `f32` (`ld.global.nc.v4.f32`), `f16` (`ld.global.nc.v2.u32` + `cvt.f32.f16`),
          `bf16` (`ld.global.nc.v2.u32` + `prmt.b32`)
        - unaligned `K` scalar fallback (`K=45`)
-       - targets `sm_75..sm_120`
+       - targets `sm_60`, `sm_61` (Pascal strict warp-convergent `shfl.sync` + FP32 acc)
+         through `sm_75..sm_120`
   4. `validate_ptx_gemm_module` negative tests:
        - missing header / bad version / bad target
        - unbalanced braces
@@ -252,7 +253,12 @@ def test_tc_gemm_fused_epilogue_combinations(act: str, fuse_bias: bool, fuse_res
 
 
 def test_tc_gemm_rejects_invalid_args_and_sm75() -> None:
-    """`emit_ptx_tc_gemm_cpasync` rejects sm_75, bad dtypes, bad acts, and non-positive shapes."""
+    """`emit_ptx_tc_gemm_cpasync` rejects Pascal sm_60/sm_61, sm_75, bad dtypes, bad acts, and non-positive shapes."""
+    for pascal_sm in (60, 61, "sm_60", "sm_61"):
+        with pytest.raises(ValueError, match=r"(?s)Pascal.*sm_60.*sm_61.*Tensor Cores.*cp\.async"):
+            emit_ptx_tc_gemm_cpasync(64, 64, 64, dtype="f16", sm=pascal_sm)
+        with pytest.raises(ValueError, match=r"(?s)Pascal.*Tensor Cores.*cp\.async"):
+            tc_gemm_launch_config(64, 64, 64, dtype="f16", sm=pascal_sm)
     with pytest.raises(ValueError, match="sm_80"):
         emit_ptx_tc_gemm_cpasync(64, 64, 64, dtype="f16", sm=75)
     with pytest.raises(ValueError, match="dtype"):
@@ -307,13 +313,106 @@ def test_skinny_splitk_all_m_splitk_and_dtypes(m: int, split_k: int, dtype: str)
         assert res_red.ok, f"Split-K reduce failed: {res_red.errors}"
 
 
-@pytest.mark.parametrize("sm", [75, 80, 89, 90, 100, 120])
+@pytest.mark.parametrize("sm", [60, 61, 75, 80, 89, 90, 100, 120])
 def test_skinny_splitk_across_all_sms_and_non_divisible_shapes(sm: int) -> None:
-    """Skinny Split-K supports sm_75..sm_120, non-multiple-of-8 M (e.g. M=13), and odd K=45."""
+    """Skinny Split-K supports Pascal sm_60/sm_61 through sm_120, non-multiple-of-8 M (M=13), and odd K=45."""
     for (m, n, k, dt) in ((13, 12, 512, "f32"), (5, 1, 45, "f16"), (9, 17, 45, "bf16")):
         ptx = emit_ptx_skinny_splitk(m, n, k, split_k=4, dtype=dt, sm=sm)
         res = validate_ptx_gemm_module(ptx, run_ptxas=True)
         assert res.ok, f"Failed sm_{sm} ({m},{n},{k},{dt}): {res.errors}"
+        assert res.target == f"sm_{sm}"
+
+
+@pytest.mark.parametrize("sm_arg,expected_target", [(60, "sm_60"), (61, "sm_61"), ("sm_60", "sm_60"), ("sm_61", "sm_61")])
+@pytest.mark.parametrize("ptx_ver", [None, "8.0", "8.7"])
+@pytest.mark.parametrize("dtype", ["f32", "f16", "bf16"])
+def test_pascal_sm60_sm61_skinny_splitk_and_reduce_emission(
+    sm_arg: int | str,
+    expected_target: str,
+    ptx_ver: str | None,
+    dtype: str,
+) -> None:
+    """Verify Pascal (`sm_60`/`sm_61`) PTX 8.0/8.7 Split-K & reduce: warp-convergent shfl.sync, FP32 acc, 0 sm_70+ ops."""
+    expected_ver = ptx_ver or "8.0"
+    cfg = skinny_splitk_launch_config(16, 128, 256, split_k=4, dtype=dtype, sm=sm_arg, ptx_version=ptx_ver)
+    assert cfg.target == expected_target
+    assert cfg.ptx_version == expected_ver
+    assert cfg.smem_bytes == 0
+
+    ptx_sk = emit_ptx_skinny_splitk(16, 128, 256, split_k=4, dtype=dtype, sm=sm_arg, ptx_version=ptx_ver)
+    res_sk = validate_ptx_gemm_module(ptx_sk, run_ptxas=True)
+    assert res_sk.ok, f"Pascal Split-K validation failed ({expected_target}, v{expected_ver}, {dtype}): {res_sk.errors}"
+    assert res_sk.target == expected_target
+    assert res_sk.version == expected_ver
+    assert f".target {expected_target}" in ptx_sk
+    assert f".version {expected_ver}" in ptx_sk
+
+    # Strict warp-convergent K-loop & shfl.sync, pure FP32 FMA accumulation, zero sm_70+ instructions
+    code_only = "\n".join(re.sub(r"//.*", "", ln) for ln in ptx_sk.splitlines())
+    assert "L_SK_NEXT:" in code_only
+    assert "shfl.sync.bfly.b32" in code_only
+    assert "0xffffffff" in code_only
+    assert "fma.rn.f32" in code_only
+    for forbidden_sm70p in (
+        "bar.warp.sync",
+        "cp.async",
+        "ldmatrix",
+        "mma.sync",
+        "mbarrier",
+        "wgmma",
+        "redux.sync",
+        ".bf16",
+        ".tf32",
+    ):
+        assert forbidden_sm70p not in code_only, f"Forbidden sm_70+ op {forbidden_sm70p!r} emitted for {expected_target}"
+
+    # Verify companion deterministic Split-K reduction + fused epilogue on Pascal
+    for act in ("none", "relu", "silu", "gelu"):
+        ptx_red = emit_ptx_splitk_reduce(
+            16, 128, split_k=4, sm=sm_arg, act=act, fuse_bias=True, fuse_residual=True, ptx_version=ptx_ver
+        )
+        res_red = validate_ptx_gemm_module(ptx_red, run_ptxas=True)
+        assert res_red.ok, f"Pascal Split-K reduce failed ({expected_target}, {act}): {res_red.errors}"
+        assert res_red.target == expected_target
+        assert res_red.version == expected_ver
+
+
+def test_validator_rejects_sm70_plus_ops_on_pascal_sm60_sm61() -> None:
+    """`validate_ptx_gemm_module` rejects Tensor Core, cp.async, ldmatrix, bar.warp.sync, & bf16/tf32 ops on sm_60/61."""
+    tc_ptx = emit_ptx_tc_gemm_cpasync(64, 64, 64, dtype="f16", sm=89)
+    for pascal_tgt in ("sm_60", "sm_61"):
+        bad_tc = tc_ptx.replace(".target sm_89", f".target {pascal_tgt}")
+        res_tc = validate_ptx_gemm_module(bad_tc, run_ptxas=False)
+        assert not res_tc.ok
+        assert any("cp.async" in e and pascal_tgt in e for e in res_tc.errors)
+        assert any("ldmatrix" in e and pascal_tgt in e for e in res_tc.errors)
+        assert any("Tensor Core" in e and pascal_tgt in e for e in res_tc.errors)
+
+        sk_ptx = emit_ptx_skinny_splitk(4, 64, 64, split_k=1, dtype="f32", sm=pascal_tgt)
+        assert validate_ptx_gemm_module(sk_ptx, run_ptxas=False).ok
+
+        # bar.warp.sync (Volta sm_70+ only) must be rejected on Pascal
+        bad_bws = sk_ptx.replace("L_SK_REDUCE:", "L_SK_REDUCE:\n    bar.warp.sync 0xffffffff;")
+        res_bws = validate_ptx_gemm_module(bad_bws, run_ptxas=False)
+        assert not res_bws.ok and any("bar.warp.sync" in e for e in res_bws.errors)
+
+        # Volta m8n8k4 MMA (sm_70+) must also be rejected on Pascal
+        bad_mma = sk_ptx.replace(
+            "ret;",
+            "mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%f0,%f1,%f2,%f3}, {%r0,%r1}, {%r2,%r3}, {%f0,%f1,%f2,%f3};\n    ret;",
+        )
+        res_mma = validate_ptx_gemm_module(bad_mma, run_ptxas=False)
+        assert not res_mma.ok and any("Tensor Core" in e and pascal_tgt in e for e in res_mma.errors)
+
+        # Hardware .bf16 instruction modifier (sm_80+) must be rejected on Pascal
+        bad_bf16 = sk_ptx.replace("ret;", "cvt.rn.bf16.f32 %r0, %f0;\n    ret;")
+        res_bf16 = validate_ptx_gemm_module(bad_bf16, run_ptxas=False)
+        assert not res_bf16.ok and any("bf16" in e for e in res_bf16.errors)
+
+    # Maxwell sm_50 remains unsupported
+    bad_sm50 = emit_ptx_skinny_splitk(4, 64, 64, split_k=1, dtype="f32", sm=61).replace(".target sm_61", ".target sm_50")
+    res_sm50 = validate_ptx_gemm_module(bad_sm50, run_ptxas=False)
+    assert not res_sm50.ok and any("sm_50" in e for e in res_sm50.errors)
 
 
 def test_skinny_splitk_rejects_out_of_range_args() -> None:

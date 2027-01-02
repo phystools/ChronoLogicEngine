@@ -5,7 +5,7 @@
   \:::::/      Bare-Metal Multi-Vendor GPU Compute Core
    \:::/       Zero-Copy · Single-Pass · Pure-ISA · ChronoVM
     ):(
-   / . \       CUDA (sm_75..sm_120) · ROCm · Metal 3/4 · Pure-ISA
+   / . \       CUDA (sm_60..sm_120) · ROCm (gfx803..gfx1201) · Metal 3/4
   / .:. \      Zero Hard PyTorch Dependency · MITNC-1.0
  /:::::::\
 |_________|
@@ -20,7 +20,7 @@
 [![Docs: ChronoLogic](https://img.shields.io/badge/Docs-phystools.github.io%2FChronoLogic-3b82f6.svg)](https://phystools.github.io/ChronoLogic/)
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-blue.svg)](LICENSE)
 [![Backends: CUDA | ROCm | Metal | Pure-ISA](https://img.shields.io/badge/Backends-CUDA%20%7C%20ROCm%20%7C%20Metal%20%7C%20Pure--ISA-10b981.svg)](#architecture)
-[![Kernels: 40/40 Zero-Spill](https://img.shields.io/badge/Compute%20Kernels-40%2F40%20Zero--Spill-6366f1.svg)](#verified-live-silicon-results)
+[![Kernels: 42/42 Zero-Spill](https://img.shields.io/badge/Compute%20Kernels-42%2F42%20Zero--Spill-6366f1.svg)](#verified-live-silicon-results)
 [![ChronoBLAS: 9 Kernels](https://img.shields.io/badge/ChronoBLAS-9%20Zero--Spill%20Kernels-ec4899.svg)](#2-chronoblas--9-zero-spill-gemm--fused-mlp-kernels)
 [![Companion Simulator: phystools/ChronoLogic](https://img.shields.io/badge/Physics%20Simulator-phystools%2FChronoLogic-f59e0b.svg)](https://github.com/phystools/ChronoLogic)
 
@@ -28,20 +28,34 @@
 
 ## Architecture
 
-**ChronoLogic Engine (`v0.2.0`)** extracts the pure general-purpose GPU compute stack from `phystools/ChronoLogic` into five tightly integrated, zero-bloat layers (`40/40` 3-way CUDA/ROCm/Metal ABI parity, `120/120 = 0 B` spill across `gfx1032/1035/1103`, `317/317` pytest PASS, zero eager `torch` import at module load time):
+**ChronoLogic Engine (`v0.2.1`)** extracts the pure general-purpose GPU compute stack from `phystools/ChronoLogic` into five tightly integrated, zero-bloat layers (`42/42` 3-way CUDA/ROCm/Metal ABI parity, **`882/882` AMD HSACO kernel-arch builds = `0 B` spill across 21 architectures from Polaris RX 580 `gfx803` through RDNA4 `gfx1201`**, **8 CUDA 12.8 PTX 8.7 (`r570+`) bundles across `sm_60`/`sm_61`/`sm_75`/`sm_80`**, `389+` pytest PASS, zero eager `torch` import at module load time):
 
 ```mermaid
 flowchart LR
     PY["Python SDK (chronologic_engine / chrono_engine)\nZero Hard PyTorch Import"] --> BLAS["ChronoBLAS (9 Zero-Spill Kernels)\nSplit-K Skinny · 64x64/128x64 · TC\nFused SwiGLU · Persistent MLP2"]
-    PY --> ML["ChronoMLOps (30 Zero-Spill Kernels)\nfused_rgbd_patch_norm · multi-CTA prefix_scan\nO(N) radix_topk · 8-Warp attn_pool · RB-SOR Depth"]
+    PY --> ML["ChronoMLOps (32 Zero-Spill Kernels)\ncond_u8_joint · geodesic_scan_h · 2D RB-SOR\nfused_rgbd_patch_norm · prefix_scan · radix_topk"]
     PY --> VM["ChronoVM v2 (Ops 9/10)\nSingle-Launch Persistent Mega-Kernel\n4,096 B LDS Bytecode + LDS WAVE32_GEMV"]
-    PY --> ASM["Chrono-ASM (chronologic_engine.isa)\nnvidia_isa.py PTX 8.x TC/cp.async Emitter\nO(L log L) + O(1) Bitmask PTX -> RDNA2"]
+    PY --> ASM["Chrono-ASM (chronologic_engine.isa)\nPascal sm_60/61 + TC/cp.async PTX 8.x Emitter\nRDNA2 HW Atomics + O(L log L) PTX -> RDNA2"]
     PY --> PIPE["Hybrid & Zero-Stall Pipelines\nChronoHybridAutogradBridge\nDualGpu · AsyncLayer · PinnedRing · MemmapFP16"]
-    BLAS & ML & VM & ASM --> RT["Dynamic Pure-Compute Runtime (gpu_runtime.hpp)\nCUDA · ROCm (amdhip64_6) · Apple Metal 3/4 · iGPU\n2-Stage WDDM Poll · Non-Blocking Flush · External Streams"]
-    PY --> SHIM["Lock-Free Pure-Compute CUDA/HIP Drop-In Shim\ncu* + cuda* + hip* + CUDA Graphs + PTX-on-AMD\nZero-Dep C++ ELF64 .hsaco KFD Loader (4.25 us/launch)"]
+    BLAS & ML & VM & ASM --> RT["Dynamic Pure-Compute Runtime (gpu_runtime.hpp)\nCUDA (sm_60..120) · ROCm (gfx803..1201) · Metal 3/4 · iGPU\nHeader-Verified PTX/HSACO · cuModuleLoadDataEx JIT Logs"]
+    PY --> SHIM["Lock-Free Pure-Compute CUDA/HIP Drop-In Shim\ncu* + cuda* + hip* + Mapped Host + Non-Blocking Streams\nZero-Dep C++ ELF64 .hsaco KFD Loader (4.25 us/launch)"]
 ```
 
-### 1. Single-Pass, Linearized & RGB-D ML/AI Compute Core (`ChronoMLOps`, 30 Zero-Spill Kernels)
+### What's New in `v0.2.1` (NVIDIA Pascal `sm_60/61`, AMD RX 580 `gfx803` → RDNA4 `gfx1201` & Live RTX 4090 `ChronoBLAS vs cuBLAS`)
+- **Full NVIDIA Pascal (`sm_60`/`sm_61`, GTX 10-series / P100) Support & Header-Verified PTX Loading (`r570+`):**
+  - Ships per-architecture CUDA 12.8 **PTX 8.7** modules (`*_sm_60.ptx`, `*_sm_61.ptx`, `*_sm_75.ptx`, `*_sm_80.ptx`) with **zero** `sm_70+` instructions (`mma.sync`, `cp.async`, `ldmatrix`, `bar.warp.sync`, `mbarrier`, `.bf16`, `.tf32`) in `sm_60`/`sm_61` and Pascal-convergent warp shuffles across all 42 kernels. *(Requires NVIDIA driver `r570+` for PTX 8.7; live-verified across all 4 targets on RTX 4090 — physical GTX 10-series hardware validation welcome.)*
+  - `_pick_cuda_module()` parses actual `.target sm_N` and `.version` headers from every `.ptx` (never trusting filenames), picks the highest compatible architecture `<= device_cc`, and raises a clear diagnostic `RuntimeError` naming the GPU, available PTX targets, and driver version when incompatible.
+  - Unified `CudaBackend::load_module_data()` calls `cuModuleLoadDataEx` with JIT error log capture (`cblas_last_error()` / `cml_last_error()` / `cvm_last_error()`), surfacing exact CUDA JIT diagnostics in Python exceptions.
+  - CI wheel verifier (`scripts/verify_wheel_binaries.py`) validates every bundled `.ptx` header/target/version/entry-set and every AMDGPU ELF64 `.hsaco` machine code & `0 B` spill budget inside the built `.whl`.
+- **Full AMD Polaris RX 580 (`gfx803`) → RDNA4 (`gfx1201`) & CDNA Compatibility (`21` Architectures, `882/882` = `0 B` Spills):**
+  - Fixed Wave64 `GPU_WAVE_BALLOT_U32` upper-half lane shifting (`threadIdx.x & 32u`), `__GFX8__` LDS barriers, RDNA1 (`gfx101x`) `v_dot2_f32_f16` exclusion, and Vega20/CDNA (`gfx906..gfx942`) `fdot2` unlock.
+  - ISA-safe `_pick_rocm_module()` prevents cross-generation HSACO leakage across `gfx803`, `gfx900..gfx942`, `gfx101x`, `gfx103x`, `gfx11xx`, and `gfx12xx`.
+  - Added RDNA2 hardware `global_atomic_{s,u}{min,max}` (`0x35–0x38`, `glc`) & VOP2 `v_{min,max}_{i32,u32}` (`0x11–0x14`) in `rdna2_encoder.py`/`ptx_to_rdna2.py` (bit-exact `0` diff live on RX 6800S) and Pascal `sm_60/61` support in `nvidia_isa.py`.
+- **Fused RGB-D Vision & Drop-In Runtime Upgrades (`42/42` Zero-Spill Kernels):**
+  - **`chrono_ml_aniso_depth_cond_u8_joint_f32`** (direct `uint8` HWC RGB + joint depth-edge conductivity, `0.096 ms` GPU at `480×640` on RX 6800S), **`chrono_ml_geodesic_scan_h_f32`** (coalesced 32-lane Hillis-Steele horizontal scan, `0.133 ms` GPU), **2D `(16×16)` L1-coherent checkerboard `rbsor`** with `lock_valid=True` (`0.0000 mm` valid drift & `s_has_hole` tile skip, including `depth_in != z_meas` + `NaN` healing), and arena-chained `anisotropic_depth_diffuse(..., return_normals=True, rgb_u8=..., lock_valid=True)` (**`1.91×–2.43×` faster wall-clock** on RX 6800S: `3.66–4.63 ms` vs `8.83–8.90 ms`).
+  - `ChronoDropInShim` defaults to non-blocking streams (`CU_STREAM_NON_BLOCKING=1`), adds `cuMemHostAlloc(0x02)` / `cuMemHostGetDevicePointer_v2` mapped host memory, `cuCtxSetCurrent`, `backend_info(device_id=...)`, and `CHRONO_STRICT_PARITY=1` (`--fmad=false` / `-ffp-contract=off`).
+
+### 1. Single-Pass, Linearized & RGB-D ML/AI Compute Core (`ChronoMLOps`, 32 Zero-Spill Kernels)
 - **Zero-Copy Flat Contiguous VRAM Arena (`ChronoFlatArena`), External Stream Binding (`set_stream` / `reset_stream`), & Bump-Staged Pinned DMA (`ChronoPinnedStagingPool`):** Accepts raw PyTorch CUDA/ROCm `.data_ptr()` zero-copy across ALL 30 ML kernels (including `set_stream(0)` default stream binding).
 - **New in `v0.2.0` (`fused_rgbd_patch_norm`, Multi-CTA `prefix_scan_u32`, Batched `O(N)` `radix_topk`, 8-Warp `attention_pool`, GPU RB-SOR Depth Diffusion):**
   - **`chrono_ml_fused_rgbd_patch_norm_f32` (`4,128 B` LDS, `0` NCHW VRAM):** 1-pass `float4` 4-row-unrolled Wave32 RGB-D / VLM ViT patchify + LayerNorm (`B=16, 224×224, P=16, D=768`: **`4.711 ms`** on RX 6800S = **`2.88×` vs scalar v1 / `37.4×` vs NumPy**, `< 1e-5` max abs diff).
@@ -58,7 +72,7 @@ Standalone `chrono_blas` module (`9/9` CUDA/ROCm/Metal ABI parity, `0 B` spills 
 - **Tiled FP32/TF32 & Tensor-Core FP16/BF16 GEMM (`sgemm_64x64`, `sgemm_128x64`, `hgemm_tc_128x64`):** ViT `(197, 768, 3072)` cold-L2 FP32 **`0.610 ms` (`3.72×` vs `wave32_gemv`)** / warm FP16 **`0.371 ms` (`2.50 TF`)**; dense **`4096³`** FP32 **`26.09 ms` (`5.27 TF`, `44.6%` peak)** & FP16 **`13.74 ms` (`10.00 TF`, `42.4%` peak)** on RX 6800S (`gfx1032`).
 - **Single-`X`-Load Fused `SwiGLU` (`fused_swiglu_{f32,tc_u16}`):** Zero intermediate gate/up HBM writes; `(2048, 2048, 5632)` FP32 **`23.38 ms` (`4.04 TF`)**, FP16 **`12.13 ms` (`7.79 TF`, `33.0%` peak)** on RX 6800S (`5.2×` uplift from hoisting `use_bf16` out of `v_dot2c`).
 - **Zero-HBM Persistent 2-Layer MLP (`persistent_mlp2_f32`):** Keeps `D_hid <= 256` fully resident in LDS/SMEM (`0 B` mid-layer HBM); `(4096 × 128→256→64)` **`0.272 ms` (`1.48 TF`)** on RX 6800S (`12.61×` @ `M=512` cold-L2 vs CPU PyTorch).
-- **Zero-`nvcc` PTX 8.x `nvidia_isa.py` & L2-Flushed `bench_vs_cublas.py`:** Pure-Python CUDA `sm_75/sm_80+` `cp.async`/`ldmatrix.x4`/`mma.sync` (`f16`, `bf16`, `tf32`) emitter (`96/96` structural/semantics tests PASS) + head-to-head cold/warm-L2 `cuBLAS`/`cuBLASLt`/`rocBLAS` benchmark harness ready for NVIDIA CUDA GPUs *(note: live CUDA/cuBLAS Colab run pending account GPU slot; zero NVIDIA numbers fabricated for `v0.2.0`)*.
+- **Zero-`nvcc` PTX 8.x `nvidia_isa.py` & Live RTX 4090 `bench_vs_cublas.py`:** Pure-Python CUDA `sm_60/61/75/80+` emitters (`148/148` ISA tests PASS) + head-to-head cold/warm-L2 `cuBLAS`/`PyTorch` benchmark verified live on NVIDIA RTX 4090 (`sm_89`): **`248/248` parity PASS**, beating PyTorch/cuBLAS by up to **`12.94×`** on RL decode (`1×256×256`), **`4.93×`** on VLM decode (`1×6144×2048 FP16`, **`1,268 GB/s`**), **`1.73×`** on ViT (`197×3072×768 FP16`), **`3.00×`** on persistent MLP2, **`2.85×`** on fused Linear+SiLU, **`2.38×`** on fused SwiGLU, **`2.37×`** on `512³ FP16`, and **`1.10×` (`69.91 TF`)** cold-L2 on `1024³ FP16`.
 
 ### 3. `ChronoVM` v2 — LDS-Hoisted Persistent Mega-Kernel with Ops 9/10 (`chrono_engine/vm.py`)
 - Hoists up to `64` 64-byte bytecode instructions (**`4,096 B` LDS**) once per workgroup + **1-warp (`tid < 32`) ballot+`ctz` header pre-scan** (`256×` redundant scan eliminated), **`CVM_OP_LINEAR_SCAN_STEP = 9u`**, and **`float4`-vectorized LDS-staged `CVM_OP_WAVE32_GEMV = 10u`**: **`1.61×` faster** than v1 (`0.0839 ms` on 8-op chains, `0.0` bit diff) and **`1.34×`** on 5-op SSM+GEMV chains (`0.1358 → 0.1014 ms`, `M=64, D=128`).
@@ -73,22 +87,22 @@ Standalone `chrono_blas` module (`9/9` CUDA/ROCm/Metal ABI parity, `0 B` spills 
 
 ---
 
-## Verified Live Silicon Results (`v0.2.0`)
+## Verified Live Silicon Results (`v0.2.1`)
 
 | Test / Benchmark | Hardware | Verified Result |
 |---|---|---|
-| **Static ABI, Spill & Test Gates (`audit_kernels` / `audit_hsaco_spills` / `pytest`)** | AMD (`gfx1032/1035/1103`) / Metal / CUDA-ready | **`40/40`** exact 3-way ABI parity, **`120/120` HSACOs = `0 B` spill**, **`317 passed, 2 skipped, 0 failed`**, pure LF, `MITNC-1.0`, zero eager `torch` |
+| **Static ABI, 21-Arch Spill, Wheel & Test Gates** | AMD (`gfx803..gfx1201`) / NVIDIA (`sm_60..sm_120`) / Metal | **`42/42`** exact 3-way ABI parity, **`882/882` HSACOs = `0 B` spill**, **`8` PTX 8.7 (`sm_60/61/75/80`, `0` `sm_70+` ops in Pascal)**, **`verify_wheel_binaries.py --require-rocm` PASS**, **`389+` pytest PASS**, zero eager `torch` |
+| **Live 4-Target PTX 8.7 Parity (`sm_60`, `sm_61`, `sm_75`, `sm_80`)** | NVIDIA RTX 4090 (`sm_89`, CUDA) | `ChronoBLAS` FP64 `rel_l2 <= 4.81e-7`; `ChronoMLOps` `<= 5.72e-6` (`lock_valid` drift **`0.0000 mm`** across all 4 targets, including `depth_in != z_meas` + `NaN`) |
+| **`ChronoBLAS` vs `PyTorch`/`cuBLAS` — Warm-L2 (`248/248` PASS)** | NVIDIA RTX 4090 (`sm_89`, CUDA) | RL `1×256×256` **`0.0051 ms` (`12.94×`)**; VLM `1×6144×2048 FP16` **`0.0199 ms` (`1,268 GB/s`, `4.93×`)**; ViT `197×3072×768 FP16` **`0.0430 ms` (`1.73×`)**; MLP2 **`3.00×`**; Linear+SiLU **`2.85×`**; SwiGLU **`2.38×`**; `512³ FP16` **`2.37×`** |
+| **`ChronoBLAS` vs `PyTorch`/`cuBLAS` — Cold-L2 (`248/248` PASS)** | NVIDIA RTX 4090 (`sm_89`, CUDA) | `4×12×512 FP16` **`0.0061 ms` (`1.51×`)**; `8×6144×2048 FP32` **`0.0850 ms` (`1.12×`)**; `1024³ FP16` `chrono_ptx_tc_cpasync` **`0.0307 ms` (`69.91 TF`, `1.10×`)** |
+| **Fused RGB-D `cond_u8_joint` + `geodesic_scan_h` + Arena `diffuse16+normals`** | AMD RX 6800S (`gfx1032`) & Radeon 680M (`gfx1035`) | `cond_u8_joint` **`0.096 ms`** GPU; `geodesic_scan_h` **`0.133 ms`** GPU; `480×640` arena-chained **`3.66–4.63 ms`** vs `8.83–8.90 ms` old FP32 (**`1.91×–2.43×`**, **`0.0000 mm`** valid drift); Radeon 680M iGPU PASS (`rel_l2=1.14e-7`) |
 | **`ChronoBLAS` Skinny Split-K FP32 `(M, 2048, 6144)` vs `wave32_gemv`** | AMD RX 6800S (`gfx1032`, ROCm) | `M=1` **`0.432 ms` (`1.27×`)**, `M=8` **`0.379 ms` (`5.24×`, `133.6 GB/s`)**, `M=16` **`0.396 ms` (`9.42×`, `128.6 GB/s`)** |
 | **`ChronoBLAS` ViT `(197, 768, 3072)` & Dense `4096³`** | AMD RX 6800S (`gfx1032`, ROCm) | ViT FP32 **`0.610 ms` (`3.72×`)** / FP16 **`0.371 ms` (`2.50 TF`)**; **`4096³`** FP32 **`26.09 ms` (`5.27 TF`)** / FP16 **`13.74 ms` (`10.00 TF`)** |
 | **`ChronoBLAS` Fused `SwiGLU` & Persistent `MLP2`** | AMD RX 6800S (`gfx1032`, ROCm) | SwiGLU `(2048, 2048, 5632)` FP16 **`12.13 ms` (`7.79 TF`)** / FP32 **`23.38 ms` (`4.04 TF`)**; MLP2 `(4096×128→256→64)` **`0.272 ms` (`1.48 TF`)** |
 | **`fused_rgbd_patch_norm` (`B=16, 224×224, P=16, D=768`)** | AMD RX 6800S (`gfx1032`, ROCm) | **`4.7112 ms`** (`0` NCHW VRAM, `<1e-5` err) — **`2.88×` vs scalar GPU v1 / `37.4×` vs NumPy** |
-| **Multi-CTA `prefix_scan_u32` (`N=2,000,000`)** | AMD RX 6800S (`gfx1032`, ROCm) | **`0.2392 ms`** (`66.9 GB/s`, `0` uint32 diff vs `np.cumsum`, removed `N<=1024` cap) |
-| **Batched `O(N)` `radix_topk` (`B=64, N=65,536, K=64`)** | AMD RX 6800S (`gfx1032`, ROCm) | **`0.5665 ms`** (`0.0f` diff, `0` DRAM scratch) — **`434.8×` vs `np.argsort`** |
-| **8-Warp `attention_pool` (Online Softmax, `1` Barrier)** | AMD RX 6800S (`gfx1032`, ROCm) | `(32,512,128)` **`2.72×`** (`0.153 ms`); `(32,2048,128)` **`4.07×`** (`0.339 ms`); `(16,4096,64)` **`5.90×`** (`0.424 ms`) |
-| **GPU RB-SOR Anisotropic Depth Diffusion + `depth_normals`** | AMD RX 6800S (`gfx1032`, ROCm) | `240×320, C=8` **`0.298–0.309 ms`** (`~3,300 FPS`); `480×640, C=3/8` **`0.724–0.731 ms`** (`~1,375 FPS`); normals **`0.070–0.099 ms`** (FP64 err `<= 2.38e-6`) |
-| **`ChronoVM` Ops 9/10 & `O(L log L)` `ptx_to_rdna2.py`** | AMD RX 6800S (`gfx1032`, ROCm) | 5-op SSM+GEMV **`0.1014 ms` (`1.34×`)**; `_compute_last_use` `L=40`: **`4.787 → 1.475 ms` (`3.2×`)**; `512²` GEMM **`797.25 GFLOPS`** (`-60%` VGPRs) |
+| **Multi-CTA `prefix_scan_u32` & Batched `O(N)` `radix_topk`** | AMD RX 6800S (`gfx1032`, ROCm) | `prefix_scan` `N=2M` **`0.2392 ms`** (`66.9 GB/s`, `0` diff); `radix_topk` `(64, 65536, 64)` **`0.5665 ms`** (**`434.8×`** vs `np.argsort`, `0.0f` diff) |
+| **8-Warp `attention_pool` & `ChronoVM` Ops 9/10 & `ptx_to_rdna2`** | AMD RX 6800S (`gfx1032`, ROCm) | `attention_pool` **`5.90×`** (`0.424 ms`); `ChronoVM` 5-op SSM+GEMV **`0.1014 ms` (`1.34×`)**; RDNA2 HW atomics `0` diff; `512²` GEMM **`797.25 GFLOPS`** (`-60%` VGPRs) |
 | **Prior `v0.1.x` Baseline (Blackwell `sm_120` & RX 6800S)** | RTX PRO 6000 / RX 6800S | `unpack_bitplane_bf16` **`13.82×`**, `scale_orient` **`6.35×`**, `dwconv1d_ln` `2.87×`, `radix_bucket` **`276.3×`**, `ChronoDropInShim` **`4.25 us/launch`** |
-| **CUDA `cuBLAS`/`cuBLASLt` & PTX 8.x Suite (`bench_vs_cublas.py`)** | NVIDIA CUDA (`sm_75..sm_120`) | **Ready for CUDA GPUs** (`96/96` structural tests PASS; live Colab run pending slot — zero numbers fabricated) |
 
 ---
 

@@ -1596,4 +1596,382 @@ def test_v014_setp_u64_64bit_immediates_and_regs_live_rx6800s(tmp_path: Path) ->
         assert int(got[3]) == 4
 
 
+# ---------------------------------------------------------------------------
+# 8. Hardware RDNA2 Scalar `min/max.{u32,s32}` & Global Atomics `atom/red.{min,max}.{u32,s32}`
+# ---------------------------------------------------------------------------
+
+def test_scalar_min_max_u32_s32_live_rx6800s(tmp_path: Path) -> None:
+    """Verify PTX `min/max.{u32,s32}` lower directly to RDNA2 VOP2 `v_{min,max}_{u,i}32` with 0 diff LIVE."""
+    ptx = """
+    .version 8.0
+    .target sm_80
+    .address_size 64
+    .visible .entry ptx_scalar_minmax_i32_u32(
+        .param .u64 p_a,
+        .param .u64 p_b,
+        .param .u64 p_smin,
+        .param .u64 p_smax,
+        .param .u64 p_umin,
+        .param .u64 p_umax,
+        .param .u64 p_clamp_s,
+        .param .u64 p_clamp_u,
+        .param .u32 p_n
+    ) {
+        .reg .pred %p<2>;
+        .reg .u32 %r<16>;
+        .reg .u64 %rd<20>;
+
+        ld.param.u64 %rd0, [p_a];
+        ld.param.u64 %rd1, [p_b];
+        ld.param.u64 %rd2, [p_smin];
+        ld.param.u64 %rd3, [p_smax];
+        ld.param.u64 %rd4, [p_umin];
+        ld.param.u64 %rd5, [p_umax];
+        ld.param.u64 %rd6, [p_clamp_s];
+        ld.param.u64 %rd7, [p_clamp_u];
+        ld.param.u32 %r0, [p_n];
+
+        mov.u32 %r1, %tid.x;
+        mov.u32 %r2, %ctaid.x;
+        mov.u32 %r3, %ntid.x;
+        mad.lo.u32 %r4, %r2, %r3, %r1;
+        setp.ge.u32 %p0, %r4, %r0;
+        @%p0 bra L_END;
+
+        mul.wide.u32 %rd8, %r4, 4;
+        add.u64 %rd9, %rd0, %rd8;
+        add.u64 %rd10, %rd1, %rd8;
+        ld.global.u32 %r5, [%rd9];
+        ld.global.u32 %r6, [%rd10];
+
+        min.s32 %r7, %r5, %r6;
+        max.s32 %r8, %r5, %r6;
+        min.u32 %r9, %r5, %r6;
+        max.u32 %r10, %r5, %r6;
+
+        // Also exercise inline const (-10, 42) and 32-bit literal (-1000, 0x80000000) operands!
+        max.s32 %r11, -10, %r5;
+        min.s32 %r11, 42, %r11;
+        min.u32 %r12, 0x80000000, %r5;
+        max.u32 %r12, %r12, 1000;
+
+        add.u64 %rd11, %rd2, %rd8;
+        add.u64 %rd12, %rd3, %rd8;
+        add.u64 %rd13, %rd4, %rd8;
+        add.u64 %rd14, %rd5, %rd8;
+        add.u64 %rd15, %rd6, %rd8;
+        add.u64 %rd16, %rd7, %rd8;
+        st.global.s32 [%rd11], %r7;
+        st.global.s32 [%rd12], %r8;
+        st.global.u32 [%rd13], %r9;
+        st.global.u32 [%rd14], %r10;
+        st.global.s32 [%rd15], %r11;
+        st.global.u32 [%rd16], %r12;
+    L_END:
+        ret;
+    }
+    """
+    specs = compile_ptx_to_rdna2_specs(ptx, block_size=64)
+    words = _unpack_words(specs[0].code)
+    vop2_ops = {w >> 25 for w in words}
+    # Verify hardware VOP2 opcodes: 17=v_min_i32, 18=v_max_i32, 19=v_min_u32, 20=v_max_u32
+    for expected_vop2 in (17, 18, 19, 20):
+        assert expected_vop2 in vop2_ops, f"Missing VOP2 integer min/max opcode {expected_vop2}"
+
+    blob = translate_ptx_to_rdna2_hsaco(ptx, arch="gfx1032", block_size=64)
+    _audit_blob_zero_spill(tmp_path, "scalar_minmax_i32_u32.hsaco", blob)
+
+    runner = _try_open_gfx1032_runner()
+    if runner is None:
+        return
+
+    rng = np.random.default_rng(5701)
+    n = 512
+    a_i32 = rng.integers(-2147483648, 2147483647, size=n, dtype=np.int32)
+    b_i32 = rng.integers(-2147483648, 2147483647, size=n, dtype=np.int32)
+    edges_a = [-2147483648, -2147483648, -1000, -11, -10, -1, 0, 1, 42, 1000, 2147483647, -1]
+    edges_b = [2147483647, -2147483648, 1000, -11, 10, 0, -1, 2147483647, 42, -1000, -2147483648, 1]
+    a_i32[: len(edges_a)] = np.array(edges_a, dtype=np.int32)
+    b_i32[: len(edges_b)] = np.array(edges_b, dtype=np.int32)
+    a_u32 = a_i32.view(np.uint32)
+    b_u32 = b_i32.view(np.uint32)
+
+    with runner:
+        mod = runner.load_hsaco_bytes(blob)
+        fn = runner.get_function(mod, "ptx_scalar_minmax_i32_u32")
+        da, db = runner.upload(a_i32), runner.upload(b_i32)
+        d_smin, d_smax = runner.alloc_bytes(n * 4), runner.alloc_bytes(n * 4)
+        d_umin, d_umax = runner.alloc_bytes(n * 4), runner.alloc_bytes(n * 4)
+        d_cs, d_cu = runner.alloc_bytes(n * 4), runner.alloc_bytes(n * 4)
+        runner.launch(
+            fn,
+            (n // 64, 1, 1),
+            (64, 1, 1),
+            [da, db, d_smin, d_smax, d_umin, d_umax, d_cs, d_cu, ctypes.c_uint32(n)],
+        )
+        got_smin = runner.download(d_smin, (n,), np.int32)
+        got_smax = runner.download(d_smax, (n,), np.int32)
+        got_umin = runner.download(d_umin, (n,), np.uint32)
+        got_umax = runner.download(d_umax, (n,), np.uint32)
+        got_cs = runner.download(d_cs, (n,), np.int32)
+        got_cu = runner.download(d_cu, (n,), np.uint32)
+
+        assert np.array_equal(got_smin, np.minimum(a_i32, b_i32))
+        assert np.array_equal(got_smax, np.maximum(a_i32, b_i32))
+        assert np.array_equal(got_umin, np.minimum(a_u32, b_u32))
+        assert np.array_equal(got_umax, np.maximum(a_u32, b_u32))
+        assert np.array_equal(got_cs, np.clip(a_i32, np.int32(-10), np.int32(42)))
+        assert np.array_equal(
+            got_cu,
+            np.maximum(np.minimum(a_u32, np.uint32(0x80000000)), np.uint32(1000)),
+        )
+
+
+def test_global_atomic_and_red_min_max_u32_s32_live_rx6800s(tmp_path: Path) -> None:
+    """Verify hardware `global_atomic_{s,u}{min,max}` (`0x35..0x38`, `glc=1` atom & `glc=0` red) LIVE on RX 6800S."""
+    ptx = """
+    .version 8.0
+    .target sm_80
+    .address_size 64
+
+    // 1. Multi-workgroup contention test covering all 8 atom/red global min/max u32/s32 ops + glc=0 non-clobber check
+    .visible .entry ptx_atom_red_minmax_buckets(
+        .param .u64 p_vals,
+        .param .u64 p_atom_acc,
+        .param .u64 p_red_acc,
+        .param .u64 p_old_out,
+        .param .u64 p_tid_check,
+        .param .u32 p_n
+    ) {
+        .reg .pred %p<2>;
+        .reg .u32 %r<16>;
+        .reg .u64 %rd<16>;
+
+        ld.param.u64 %rd0, [p_vals];
+        ld.param.u64 %rd1, [p_atom_acc];
+        ld.param.u64 %rd2, [p_red_acc];
+        ld.param.u64 %rd3, [p_old_out];
+        ld.param.u64 %rd4, [p_tid_check];
+        ld.param.u32 %r0, [p_n];
+
+        mov.u32 %r1, %tid.x;
+        mov.u32 %r2, %ctaid.x;
+        mov.u32 %r3, %ntid.x;
+        mad.lo.u32 %r4, %r2, %r3, %r1;
+        setp.ge.u32 %p0, %r4, %r0;
+        @%p0 bra L_END_B;
+
+        mul.wide.u32 %rd5, %r4, 4;
+        add.u64 %rd6, %rd0, %rd5;
+        ld.global.u32 %r5, [%rd6];
+
+        // 16 contended buckets across 1024 threads (64 threads per bucket, 4 slots x 4B = 16B per bucket)
+        and.b32 %r6, %r4, 15;
+        shl.b32 %r7, %r6, 4;
+        cvt.u64.u32 %rd7, %r7;
+        add.u64 %rd8, %rd1, %rd7;
+        add.u64 %rd9, %rd2, %rd7;
+
+        // glc=1 returning old values: slot 0=smin, 1=umin, 2=smax, 3=umax
+        atom.global.min.s32 %r8, [%rd8], %r5;
+        atom.global.min.u32 %r9, [%rd8 + 4], %r5;
+        atom.global.max.s32 %r10, [%rd8 + 8], %r5;
+        atom.global.max.u32 %r11, [%rd8 + 12], %r5;
+
+        mul.wide.u32 %rd10, %r4, 16;
+        add.u64 %rd11, %rd3, %rd10;
+        st.global.u32 [%rd11], %r8;
+        st.global.u32 [%rd11 + 4], %r9;
+        st.global.u32 [%rd11 + 8], %r10;
+        st.global.u32 [%rd11 + 12], %r11;
+
+        // glc=0 fire-and-forget reductions (must NOT clobber v0 / %tid.x!)
+        red.global.min.s32 [%rd9], %r5;
+        red.global.min.u32 [%rd9 + 4], %r5;
+        red.global.max.s32 [%rd9 + 8], %r5;
+        red.global.max.u32 [%rd9 + 12], %r5;
+
+        mov.u32 %r12, %tid.x;
+        add.u64 %rd12, %rd4, %rd5;
+        st.global.u32 [%rd12], %r12;
+    L_END_B:
+        ret;
+    }
+
+    // 2. Z-buffer rasterizer contention pattern: 2048 fragments -> 64 pixels via atom.global.min.u32 & red.global.min.u32
+    .visible .entry ptx_zbuffer_atomic_min_u32(
+        .param .u64 p_pix_idx,
+        .param .u64 p_depth_key,
+        .param .u64 p_zbuf_atom,
+        .param .u64 p_zbuf_red,
+        .param .u64 p_old_key,
+        .param .u32 p_nfrags
+    ) {
+        .reg .pred %p<2>;
+        .reg .u32 %r<10>;
+        .reg .u64 %rd<14>;
+
+        ld.param.u64 %rd0, [p_pix_idx];
+        ld.param.u64 %rd1, [p_depth_key];
+        ld.param.u64 %rd2, [p_zbuf_atom];
+        ld.param.u64 %rd3, [p_zbuf_red];
+        ld.param.u64 %rd4, [p_old_key];
+        ld.param.u32 %r0, [p_nfrags];
+
+        mov.u32 %r1, %tid.x;
+        mov.u32 %r2, %ctaid.x;
+        mov.u32 %r3, %ntid.x;
+        mad.lo.u32 %r4, %r2, %r3, %r1;
+        setp.ge.u32 %p0, %r4, %r0;
+        @%p0 bra L_END_Z;
+
+        mul.wide.u32 %rd5, %r4, 4;
+        add.u64 %rd6, %rd0, %rd5;
+        add.u64 %rd7, %rd1, %rd5;
+        ld.global.u32 %r5, [%rd6];    // pixel index
+        ld.global.u32 %r6, [%rd7];    // packed (depth << 16) | frag_id
+
+        mul.wide.u32 %rd8, %r5, 4;
+        add.u64 %rd9, %rd2, %rd8;
+        add.u64 %rd10, %rd3, %rd8;
+        atom.global.min.u32 %r7, [%rd9], %r6;
+        red.global.min.u32 [%rd10], %r6;
+
+        add.u64 %rd11, %rd4, %rd5;
+        st.global.u32 [%rd11], %r7;
+    L_END_Z:
+        ret;
+    }
+    """
+    specs = compile_ptx_to_rdna2_specs(ptx, block_size=128)
+    assert len(specs) == 2
+
+    # Static GFX1030 encoding check: verify FLAT/GLOBAL ops 0x35..0x38 with BOTH glc=1 (atom) and glc=0 (red)!
+    w0 = _unpack_words(specs[0].code)
+    global_op_glc = {
+        (((w >> 18) & 0x7F), ((w >> 16) & 1))
+        for w in w0
+        if (w >> 26) == 0x37 and (((w >> 14) & 0x3) == 2)
+    }
+    for expected_op in (0x35, 0x36, 0x37, 0x38):
+        assert (expected_op, 1) in global_op_glc, f"Missing glc=1 global atomic op {hex(expected_op)}"
+        assert (expected_op, 0) in global_op_glc, f"Missing glc=0 global red op {hex(expected_op)}"
+
+    blob = translate_ptx_to_rdna2_hsaco(ptx, arch="gfx1032", block_size=128)
+    _audit_blob_zero_spill(tmp_path, "global_atomic_minmax.hsaco", blob)
+
+    runner = _try_open_gfx1032_runner()
+    if runner is None:
+        return
+
+    rng = np.random.default_rng(5702)
+    with runner:
+        mod = runner.load_hsaco_bytes(blob)
+
+        # 1. Contended 16-bucket signed/unsigned min/max atom + red
+        n = 1024
+        n_buckets = 16
+        vals_i32 = rng.integers(-500000, 500000, size=n, dtype=np.int32)
+        # Inject signed/unsigned extreme boundary values into specific buckets
+        vals_i32[0] = np.int32(-2147483648)   # bucket 0: INT32_MIN = 0x80000000
+        vals_i32[1] = np.int32(-1)            # bucket 1: -1 = 0xFFFFFFFF
+        vals_i32[2] = np.int32(0)             # bucket 2: 0
+        vals_i32[3] = np.int32(2147483647)    # bucket 3: INT32_MAX = 0x7FFFFFFF
+        vals_i32[16] = np.int32(-123456)      # bucket 0 negative
+        vals_i32[17] = np.int32(1)            # bucket 1 small positive
+        vals_u32 = vals_i32.view(np.uint32)
+
+        # Initial sentinels per bucket: [smin=INT32_MAX, umin=0xFFFFFFFF, smax=INT32_MIN, umax=0]
+        init_buckets = np.empty((n_buckets, 4), dtype=np.uint32)
+        init_buckets[:, 0] = np.uint32(0x7FFFFFFF)
+        init_buckets[:, 1] = np.uint32(0xFFFFFFFF)
+        init_buckets[:, 2] = np.uint32(0x80000000)
+        init_buckets[:, 3] = np.uint32(0)
+
+        d_vals = runner.upload(vals_i32)
+        d_atom_acc = runner.upload(init_buckets.copy())
+        d_red_acc = runner.upload(init_buckets.copy())
+        d_old = runner.alloc_bytes(n * 16)
+        d_tid = runner.alloc_bytes(n * 4)
+
+        runner.launch(
+            runner.get_function(mod, "ptx_atom_red_minmax_buckets"),
+            (n // 128, 1, 1),
+            (128, 1, 1),
+            [d_vals, d_atom_acc, d_red_acc, d_old, d_tid, ctypes.c_uint32(n)],
+        )
+        got_atom = runner.download(d_atom_acc, (n_buckets, 4), np.uint32)
+        got_red = runner.download(d_red_acc, (n_buckets, 4), np.uint32)
+        got_old = runner.download(d_old, (n, 4), np.uint32)
+        got_tid = runner.download(d_tid, (n,), np.uint32)
+
+        assert np.array_equal(got_red, got_atom)
+        assert np.array_equal(got_tid, np.arange(n, dtype=np.uint32) & 127)
+
+        for b in range(n_buckets):
+            b_i32 = vals_i32[b::n_buckets]
+            b_u32 = vals_u32[b::n_buckets]
+            assert int(got_atom[b, 0].view(np.int32)) == int(b_i32.min())
+            assert int(got_atom[b, 1]) == int(b_u32.min())
+            assert int(got_atom[b, 2].view(np.int32)) == int(b_i32.max())
+            assert int(got_atom[b, 3]) == int(b_u32.max())
+            # Returned old-value invariants: at least one arrival sees the initial sentinel
+            # (and strictly 1 arrival for buckets 4..15 where no input equals a sentinel),
+            # and every returned old value obeys monotonicity relative to the final extremum!
+            b_old = got_old[b::n_buckets]
+            assert np.all(b_old[:, 0].view(np.int32) >= b_i32.min())
+            assert np.all(b_old[:, 1] >= b_u32.min())
+            assert np.all(b_old[:, 2].view(np.int32) <= b_i32.max())
+            assert np.all(b_old[:, 3] <= b_u32.max())
+            if b >= 4:
+                assert int(np.sum(b_old[:, 0] == np.uint32(0x7FFFFFFF))) == 1
+                assert int(np.sum(b_old[:, 1] == np.uint32(0xFFFFFFFF))) == 1
+                assert int(np.sum(b_old[:, 2] == np.uint32(0x80000000))) == 1
+                assert int(np.sum(b_old[:, 3] == np.uint32(0))) == 1
+            else:
+                assert int(np.sum(b_old[:, 0] == np.uint32(0x7FFFFFFF))) >= 1
+                assert int(np.sum(b_old[:, 1] == np.uint32(0xFFFFFFFF))) >= 1
+                assert int(np.sum(b_old[:, 2] == np.uint32(0x80000000))) >= 1
+                assert int(np.sum(b_old[:, 3] == np.uint32(0))) >= 1
+
+        # 2. Z-buffer atomicMin contention pattern (2048 fragments -> 64 pixels)
+        nfrags = 2048
+        npix = 64
+        pix_idx = rng.integers(0, npix, size=nfrags, dtype=np.uint32)
+        depths = rng.integers(1, 65535, size=nfrags, dtype=np.uint32)
+        frag_ids = np.arange(nfrags, dtype=np.uint32)
+        depth_keys = (depths << np.uint32(16)) | frag_ids
+        z_init = np.full((npix,), np.uint32(0xFFFFFFFF), dtype=np.uint32)
+
+        d_pix = runner.upload(pix_idx)
+        d_key = runner.upload(depth_keys)
+        d_za = runner.upload(z_init.copy())
+        d_zr = runner.upload(z_init.copy())
+        d_zold = runner.alloc_bytes(nfrags * 4)
+
+        runner.launch(
+            runner.get_function(mod, "ptx_zbuffer_atomic_min_u32"),
+            (nfrags // 128, 1, 1),
+            (128, 1, 1),
+            [d_pix, d_key, d_za, d_zr, d_zold, ctypes.c_uint32(nfrags)],
+        )
+        got_za = runner.download(d_za, (npix,), np.uint32)
+        got_zr = runner.download(d_zr, (npix,), np.uint32)
+        got_zold = runner.download(d_zold, (nfrags,), np.uint32)
+
+        ref_z = np.full((npix,), np.uint32(0xFFFFFFFF), dtype=np.uint32)
+        np.minimum.at(ref_z, pix_idx, depth_keys)
+        assert np.array_equal(got_za, ref_z)
+        assert np.array_equal(got_zr, ref_z)
+        # Every hit pixel must see initial 0xFFFFFFFF returned as `old` by exactly 1 fragment,
+        # and every returned `old` value must be >= final winning minimum key!
+        for p in range(npix):
+            mask = pix_idx == p
+            if np.any(mask):
+                p_olds = got_zold[mask]
+                assert int(np.sum(p_olds == np.uint32(0xFFFFFFFF))) == 1
+                assert np.all(p_olds >= ref_z[p])
+
+
+
 

@@ -1,7 +1,7 @@
 // gpu_vm.gpu — Chrono Tier 2 Single-Launch Persistent GPU Mega-Kernel Bytecode Engine
 // License: MITNC-1.0 (Chrono — https://github.com/phystools/Chrono)
 //
-// Single-source portable NVIDIA CUDA (sm_75..sm_120) + AMD ROCm HIP (gfx1032..gfx942).
+// Single-source portable NVIDIA CUDA (sm_60..sm_120) + AMD ROCm HIP (gfx803..gfx1201).
 // Exact 1:1 ABI mirror in `metal/gpu_vm.metal` (Apple Silicon Metal 3/4, ABI spec "PPUP").
 //
 // Architecture:
@@ -39,12 +39,7 @@ constexpr uint32_t CVM_NULL_OFF        = 0xFFFFFFFFu;
 constexpr uint32_t CVM_HOIST_MAX_OPS   = 64u;
 
 GPU_DEVICE uint32_t cvm_subwarp32_ballot(bool pred) {
-#if GPU_BACKEND_HIP && (GPU_WAVE_SIZE == 64)
-    uint64_t m = static_cast<uint64_t>(__ballot(pred));
-    return static_cast<uint32_t>((m >> (threadIdx.x & 32u)) & 0xFFFFFFFFull);
-#else
     return GPU_WAVE_BALLOT_U32(pred);
-#endif
 }
 
 GPU_DEVICE float cvm_subwarp32_sum(float v) {

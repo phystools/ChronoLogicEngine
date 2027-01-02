@@ -158,11 +158,34 @@ def audit_hsaco(hsaco_path: Path, fail_on_spill: bool = True, show_all: bool = F
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="Zero-Dependency Static AMDGPU HSACO Register & Spill Auditor")
-    ap.add_argument("hsaco", type=Path)
+    ap.add_argument("hsaco", nargs="*", type=Path, help="HSACO path(s); omit to audit all native/*.hsaco")
     ap.add_argument("--allow-spill", action="store_true")
     ap.add_argument("--all", action="store_true")
     args = ap.parse_args()
-    return audit_hsaco(args.hsaco, fail_on_spill=not args.allow_spill, show_all=args.all)
+    targets = list(args.hsaco)
+    if not targets:
+        native_dir = Path(__file__).resolve().parents[1] / "chrono_engine" / "native"
+        targets = sorted(native_dir.glob("*.hsaco"))
+        if not targets:
+            print(f"[HSACO AUDIT] No .hsaco files found in {native_dir}", file=sys.stderr)
+            return 1
+    rc_all = 0
+    total_kernels = 0
+    total_spills = 0
+    for p in targets:
+        meta = _extract_amdgpu_metadata(p.read_bytes())
+        klist = meta.get("amdhsa.kernels", [])
+        total_kernels += len(klist)
+        total_spills += sum(1 for k in klist if int(k.get(".private_segment_fixed_size", 0)) > 0)
+        rc = audit_hsaco(p, fail_on_spill=not args.allow_spill, show_all=args.all)
+        if rc != 0:
+            rc_all = 1
+    if len(targets) > 1:
+        print(
+            f"[HSACO AUDIT SUMMARY] {len(targets)} HSACOs | {total_kernels} kernel-arch builds | "
+            f"{total_spills} with spill > 0B"
+        )
+    return rc_all
 
 
 if __name__ == "__main__":

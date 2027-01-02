@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chronologic-engine"
-version = "0.2.0"
+version = "0.2.1"
 description = "ChronoLogic Engine — Bare-Metal Multi-Vendor Zero-Copy GPU Compute Core, Single-Pass ML/AI Kernels, ChronoVM Persistent Mega-Kernel, Chrono-ASM Pure-ISA Emitters & Lightweight Drop-In Runtime (CUDA, ROCm, Metal, Vulkan)"
 readme = "README.md"
 license = "LicenseRef-MITNC-1.0"

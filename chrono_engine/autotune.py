@@ -1,8 +1,8 @@
 """GPU Hardware Autodetection, Module Resolution & Auto-Tuning for Chrono.
 
 Supports:
-  - NVIDIA CUDA (`sm_70..sm_120+`): cuBLAS BF16/FP16 Tensor Cores + CUDA Driver API.
-  - AMD ROCm (`gfx1032`/`gfx1035`/`gfx1100`/`gfx942`+): RDNA2/3/4 native FP16 `v_dot2c` / Linux rocBLAS MFMA.
+  - NVIDIA CUDA (`sm_60..sm_120+`): Pascal through Blackwell + CUDA Driver API.
+  - AMD ROCm (`gfx803..gfx1201`, `gfx900..gfx942`): Polaris RX 580 through RDNA4 & CDNA.
   - Apple Silicon Metal (`Apple7..Apple10+`, M1–M5+): Metal 3/4 runtime `.metal` compilation +
     persistent `MTLBinaryArchive` caching + MPS / `simdgroup` / Metal 4 tensor ops + Unified Memory.
 
@@ -264,40 +264,264 @@ def _pick_metal_module(
     return generic_lib
 
 
-def _pick_cuda_module(kind: str, arch_name: str = "") -> Path:
-    prefix = "chrono_blas" if kind == "blas" else "chrono_engine_all"
-    cands: list[Path] = []
-    if arch_name:
-        cands.append(NATIVE_DIR / f"{prefix}_{arch_name}.cubin")
-        cands.append(NATIVE_DIR / f"{prefix}_{arch_name}.ptx")
-    cands.extend([
-        NATIVE_DIR / f"{prefix}_cuda.fatbin",
-        NATIVE_DIR / f"{prefix}_cuda.cubin",
-        NATIVE_DIR / f"{prefix}_cuda.ptx",
-    ])
-    for p in cands:
-        if p.exists():
-            return p
-    return cands[-1]
+_PTX_TARGET_RE = re.compile(r"^\s*\.target\s+sm_(\d+)", re.MULTILINE)
+_PTX_VERSION_RE = re.compile(r"^\s*\.version\s+(\d+)\.(\d+)", re.MULTILINE)
+_FATBIN_PTX_TARGET_RE = re.compile(rb"\.target\s+sm_(\d+)")
 
 
-def _pick_rocm_module(kind: str, arch_name: str = "") -> Path:
+def _parse_sm_cc(arch_name: str) -> int | None:
+    clean = arch_name.strip().lower()
+    if not clean:
+        return None
+    m = re.match(r"^(?:sm|compute)_(\d+)", clean)
+    if m:
+        return int(m.group(1))
+    if clean.isdigit():
+        return int(clean)
+    return None
+
+
+def _parse_ptx_header(path: Path) -> tuple[int, tuple[int, int] | None] | None:
+    """Parse actual `.target sm_N` and `.version M.m` from a PTX file header (never trust filenames)."""
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(8192).decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    m_tgt = _PTX_TARGET_RE.search(head)
+    if not m_tgt:
+        return None
+    target_sm = int(m_tgt.group(1))
+    m_ver = _PTX_VERSION_RE.search(head)
+    ver = (int(m_ver.group(1)), int(m_ver.group(2))) if m_ver else None
+    return target_sm, ver
+
+
+def _query_cuda_driver_version() -> str:
+    """Safely query the installed NVIDIA CUDA driver version via `cuDriverGetVersion`."""
+    cands = ("nvcuda.dll",) if sys.platform == "win32" else ("libcuda.so.1", "libcuda.so")
+    for lib_name in cands:
+        try:
+            lib = ctypes.CDLL(lib_name)
+            fn = getattr(lib, "cuDriverGetVersion", None)
+            if fn is None:
+                continue
+            fn.argtypes = [ctypes.POINTER(c_int)]
+            fn.restype = c_int
+            ver = c_int(0)
+            if int(fn(ctypes.byref(ver))) == 0 and ver.value > 0:
+                major = ver.value // 1000
+                minor = (ver.value % 1000) // 10
+                return f"{major}.{minor}"
+        except OSError:
+            continue
+    return "unknown"
+
+
+def _fatbin_supports_cc(path: Path, device_cc: int) -> bool:
+    """Conservatively verify whether a generic `.fatbin` explicitly embeds a target <= device_cc."""
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return False
+    for m in _FATBIN_PTX_TARGET_RE.finditer(raw):
+        if int(m.group(1)) <= device_cc:
+            return True
+    return False
+
+
+def _pick_cuda_module(
+    kind: str,
+    profile: GpuProfile | None = None,
+    arch_name: str = "",
+) -> Path:
+    """Select the highest-capability compatible CUDA module by parsing actual PTX headers.
+
+    - Exact `.cubin` / `.fatbin` are selected ONLY on exact `arch_name` match.
+    - All `{prefix}_*.ptx` files have `.target sm_N` and `.version M.m` parsed from their header;
+      filenames are never trusted, and the highest `N <= device_cc` is selected.
+    - When `profile is None` and `arch_name == ""` (no-arch probe from `resolve_gpu_module`),
+      returns the highest/first existing CUDA module or a non-existent default `Path`.
+    - When a concrete device (`profile` or `arch_name`) has no compatible module, raises a clear
+      `RuntimeError` with device, bundled targets, PTX version, and driver version.
+    """
+    if isinstance(profile, str) and not arch_name:
+        arch_name = profile
+        profile = None
+
     prefix = "chrono_blas" if kind == "blas" else "chrono_engine_all"
-    cands: list[Path] = []
-    if arch_name:
-        cands.append(NATIVE_DIR / f"{prefix}_{arch_name}.hsaco")
-    cands.extend([
-        NATIVE_DIR / f"{prefix}_gfx1032.hsaco",
-        NATIVE_DIR / f"{prefix}_gfx10-3-generic.hsaco",
-        NATIVE_DIR / f"{prefix}_gfx1035.hsaco",
-    ])
-    for p in cands:
-        if p.exists():
-            return p
-    globbed = sorted(NATIVE_DIR.glob(f"{prefix}_gfx*.hsaco"))
-    if globbed:
-        return globbed[0]
-    return cands[0]
+
+    device_cc: int | None = None
+    if profile is not None:
+        if profile.cc_major > 0:
+            device_cc = int(profile.cc_major) * 10 + int(profile.cc_minor)
+        elif profile.arch_name:
+            device_cc = _parse_sm_cc(profile.arch_name)
+    if device_cc is None and arch_name:
+        device_cc = _parse_sm_cc(arch_name)
+
+    raw_arch = (arch_name or (profile.arch_name if profile is not None else "")).strip().lower()
+    if device_cc is not None and not raw_arch:
+        raw_arch = f"sm_{device_cc}"
+
+    parsed_ptx: list[tuple[int, tuple[int, int] | None, Path]] = []
+    for p in sorted(NATIVE_DIR.glob(f"{prefix}_*.ptx")):
+        hdr = _parse_ptx_header(p)
+        if hdr is not None:
+            parsed_ptx.append((hdr[0], hdr[1], p))
+
+    # No-arch / no-profile probe (used by resolve_gpu_module backend detection)
+    if device_cc is None:
+        if parsed_ptx:
+            return max(parsed_ptx, key=lambda item: (item[0], item[2].name))[2]
+        for p in (
+            NATIVE_DIR / f"{prefix}_cuda.fatbin",
+            NATIVE_DIR / f"{prefix}_cuda.cubin",
+            NATIVE_DIR / f"{prefix}_cuda.ptx",
+        ):
+            if p.exists():
+                return p
+        cubins = sorted(NATIVE_DIR.glob(f"{prefix}_sm_*.cubin"))
+        if cubins:
+            return cubins[-1]
+        return NATIVE_DIR / f"{prefix}_sm_61.ptx"
+
+    # Concrete device selection:
+    # 1. Exact arch_name .cubin match ONLY
+    exact_names: list[str] = []
+    if raw_arch:
+        exact_names.append(raw_arch)
+    canon_arch = f"sm_{device_cc}"
+    if canon_arch not in exact_names:
+        exact_names.append(canon_arch)
+
+    for nm in exact_names:
+        cubin_p = NATIVE_DIR / f"{prefix}_{nm}.cubin"
+        if cubin_p.exists():
+            return cubin_p
+
+    # 2. Exact arch_name .fatbin match ONLY
+    for nm in exact_names:
+        fatbin_exact = NATIVE_DIR / f"{prefix}_{nm}.fatbin"
+        if fatbin_exact.exists():
+            return fatbin_exact
+
+    # 3. Highest parsed PTX header `.target sm_N <= device_cc`
+    compat = [item for item in parsed_ptx if item[0] <= device_cc]
+    if compat:
+        best = min(
+            compat,
+            key=lambda item: (
+                -item[0],
+                0 if item[2].name == f"{prefix}_sm_{item[0]}.ptx" else 1,
+                item[1] if item[1] is not None else (999, 999),
+                item[2].name,
+            ),
+        )
+        return best[2]
+
+    # 4. Generic .fatbin ONLY if it explicitly contains a verified compatible target
+    generic_fatbin = NATIVE_DIR / f"{prefix}_cuda.fatbin"
+    if generic_fatbin.exists() and _fatbin_supports_cc(generic_fatbin, device_cc):
+        return generic_fatbin
+
+    # 5. Clear actionable diagnostic when no compatible module is bundled
+    dev_label = (
+        profile.device_name
+        if (profile is not None and profile.device_name)
+        else (raw_arch or f"sm_{device_cc}")
+    )
+    target_set = {t for t, _, _ in parsed_ptx}
+    for cub in sorted(NATIVE_DIR.glob(f"{prefix}_sm_*.cubin")):
+        cc_c = _parse_sm_cc(cub.stem[len(prefix) + 1:])
+        if cc_c is not None:
+            target_set.add(cc_c)
+    sorted_targets = sorted(target_set)
+    targets_str = ", ".join(f"sm_{t}" for t in sorted_targets) if sorted_targets else "none"
+    vers = [v for _, v, _ in parsed_ptx if v is not None]
+    max_ver_str = f"{max(vers)[0]}.{max(vers)[1]}" if vers else "unknown"
+    driver_ver = _query_cuda_driver_version()
+    raise RuntimeError(
+        f"No ChronoLogic kernels for {dev_label} (sm_{device_cc}). "
+        f"This build has {targets_str} (PTX {max_ver_str}). "
+        f"Driver: {driver_ver}. "
+        f"Install chronologic-engine 0.2.1 or newer."
+    )
+
+
+def _rocm_same_family_generic(arch: str) -> str | None:
+    """Return strict same-family ROCm generic target ONLY (never cross-generation)."""
+    if re.fullmatch(r"gfx103[0-9a-f]", arch):
+        return "gfx10-3-generic"
+    if re.fullmatch(r"gfx101[0-9a-f]", arch):
+        return "gfx10-1-generic"
+    if re.fullmatch(r"gfx110[0-9a-f]", arch):
+        return "gfx11-generic"
+    if re.fullmatch(r"gfx120[0-9a-f]", arch):
+        return "gfx12-generic"
+    return None
+
+
+def _pick_rocm_module(
+    kind: str,
+    profile: GpuProfile | None = None,
+    arch_name: str = "",
+) -> Path:
+    """Select an ISA-exact (or strict same-family generic) AMD ROCm `.hsaco` module.
+
+    Supports full AMD lineage from Polaris RX 580 (`gfx803`) through RDNA4 (`gfx1201`) & CDNA,
+    and strictly refuses cross-generation ISA mismatches (e.g. `gfx803` <-> `gfx1032` <-> `gfx1100`
+    <-> `gfx1200`). Preserves no-arch probe behavior when `profile is None` and `arch_name == ""`.
+    """
+    if isinstance(profile, str) and not arch_name:
+        arch_name = profile
+        profile = None
+
+    prefix = "chrono_blas" if kind == "blas" else "chrono_engine_all"
+    raw_arch = arch_name or (profile.arch_name if profile is not None else "")
+    eff_arch = raw_arch.split(":")[0].strip().lower()
+
+    # No-arch / no-profile probe
+    if not eff_arch:
+        for p in (
+            NATIVE_DIR / f"{prefix}_gfx1032.hsaco",
+            NATIVE_DIR / f"{prefix}_gfx10-3-generic.hsaco",
+            NATIVE_DIR / f"{prefix}_gfx1035.hsaco",
+        ):
+            if p.exists():
+                return p
+        globbed = sorted(NATIVE_DIR.glob(f"{prefix}_gfx*.hsaco"))
+        if globbed:
+            return globbed[0]
+        return NATIVE_DIR / f"{prefix}_gfx1032.hsaco"
+
+    # 1. Exact architecture match first
+    exact = NATIVE_DIR / f"{prefix}_{eff_arch}.hsaco"
+    if exact.exists():
+        return exact
+
+    # 2. Strict same-family generic ONLY (never cross-generation!)
+    generic_arch = _rocm_same_family_generic(eff_arch)
+    if generic_arch is not None:
+        generic_p = NATIVE_DIR / f"{prefix}_{generic_arch}.hsaco"
+        if generic_p.exists():
+            return generic_p
+
+    # 3. Refuse cross-gen ISA mismatch with actionable diagnostic
+    avail = sorted(p.stem[len(prefix) + 1:] for p in NATIVE_DIR.glob(f"{prefix}_gfx*.hsaco"))
+    avail_str = ", ".join(avail) if avail else "none"
+    dev_label = (
+        profile.device_name
+        if (profile is not None and profile.device_name)
+        else "AMD ROCm GPU"
+    )
+    raise RuntimeError(
+        f"No compatible ChronoLogic ROCm kernels for {dev_label} ({eff_arch}). "
+        f"This build has {avail_str}. "
+        f"Refusing cross-generation ISA fallback. "
+        f"Rebuild with CHRONO_ROCM_ARCHS={eff_arch} (or CHRONO_ROCM_ARCHS=all) "
+        f"or install chronologic-engine 0.2.1 or newer."
+    )
 
 
 def resolve_gpu_module(
@@ -346,9 +570,9 @@ def resolve_gpu_module(
     if eff_backend == "metal":
         mod = _pick_metal_module(kind, profile=prof, arch_name=arch_name)
     elif eff_backend == "cuda":
-        mod = _pick_cuda_module(kind, arch_name)
+        mod = _pick_cuda_module(kind, profile=prof, arch_name=arch_name)
     else:
-        mod = _pick_rocm_module(kind, arch_name)
+        mod = _pick_rocm_module(kind, profile=prof, arch_name=arch_name)
 
     if not mod.exists():
         raise FileNotFoundError(
@@ -377,25 +601,26 @@ def recommend_training_config(profile: GpuProfile | None) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 def has_fast_fp64(profile: GpuProfile | None) -> bool:
-    """Return True ONLY on true 1/2-rate FP64 datacenter silicon (A100/H100/B100-B300, CDNA).
+    """Return True ONLY on true 1/2-rate FP64 datacenter silicon (P100/A100/H100/B100-B300, Vega20/CDNA).
 
     Workstation/consumer Blackwell (`sm_120` RTX PRO 6000 / RTX 5090), Ada (`sm_89`),
-    Ampere consumer (`sm_86`), RDNA2/3/4, and Apple Silicon execute FP64 at 1/64-1/16 rate
+    Ampere consumer (`sm_86`), Pascal consumer (`sm_61` GTX 10-series), Polaris (`gfx803`),
+    Vega10 (`gfx900`), RDNA1/2/3/4, and Apple Silicon execute FP64 at 1/64-1/16 rate
     and MUST default inner reductions to full-rate FP32 (`CHRONO_FAST_FP64=0`).
     """
     if profile is None:
         return False
     if profile.backend == "cuda":
         cc = profile.cc_major * 10 + profile.cc_minor
-        return cc in (80, 90, 100, 103)
+        return cc in (60, 80, 90, 100, 103)
     if profile.backend == "rocm":
         a = profile.arch_name.lower()
-        return a.startswith(("gfx908", "gfx90a", "gfx94"))
+        return a.startswith(("gfx906", "gfx908", "gfx90a", "gfx94"))
     return False
 
 
 def resolve_cuda_ptx_fallback_arch(arch_name: str, supported_archs: Sequence[str]) -> str:
-    """Select native SM target if supported, else safe forward-JIT PTX fallback (`sm_120 -> compute_90`)."""
+    """Select native SM target if supported, else highest safe forward-JIT PTX target <= device."""
     clean = arch_name.strip().lower()
     if clean.startswith("compute_"):
         sm = "sm_" + clean[len("compute_"):]
@@ -406,18 +631,21 @@ def resolve_cuda_ptx_fallback_arch(arch_name: str, supported_archs: Sequence[str
     sup = {s.strip().lower() for s in supported_archs}
     if sm in sup:
         return sm
-    # Prefer highest supported compute capability below target (e.g., sm_120 -> compute_90 on CUDA 12.6!)
-    try:
-        target_num = int(sm.split("_")[1])
-    except (IndexError, ValueError):
-        target_num = 90
-    best = 80
+    m_tgt = re.match(r"^sm_(\d+)$", sm)
+    if not m_tgt:
+        raise ValueError(f"Unrecognized CUDA architecture target: {arch_name!r}")
+    target_num = int(m_tgt.group(1))
+    best: int | None = None
     for s in sup:
         m = re.match(r"^(?:sm|compute)_(\d+)$", s)
         if m:
             v = int(m.group(1))
-            if v <= target_num and v > best:
+            if v <= target_num and (best is None or v > best):
                 best = v
+    if best is None:
+        raise ValueError(
+            f"No supported CUDA PTX target <= {sm} in {sorted(sup)}"
+        )
     return f"compute_{best}"
 
 
@@ -496,6 +724,10 @@ def get_recommended_gemm_tile(
     # Architecture-specific analytical defaults (RDNA2 v_dot2c, RDNA3/4 WMMA, CUDA Tensor Core, Apple SIMDGroup)
     # 12-CU APU gate (Pass 6): keep 64x64 tiles on <24 CU APUs when M < 768 (+11% measured on 680M B=2).
     low_cu_small_m = (cu_count is not None and cu_count < 24 and int(m) < 768)
+    if a.startswith(("gfx803", "gfx900", "gfx101")):
+        return GemmTileConfig(bm=64, bn=64, bk=16, lds_pad=4, vec_width=4, isa_path="fp32")
+    if a.startswith("gfx906"):
+        return GemmTileConfig(bm=128, bn=64, bk=32, lds_pad=8, vec_width=4, isa_path="v_dot2c_f32_f16")
     if a.startswith("gfx103"):
         # RDNA2 (RX 6800S / Radeon 680M): 32KB Infinity-friendly tile + LDS pad=8 avoids bank conflicts
         bm = 64 if (low_cu_small_m or int(m) < 512 or a.startswith("gfx1035")) else 128
@@ -507,6 +739,8 @@ def get_recommended_gemm_tile(
         return GemmTileConfig(bm=128, bn=128, bk=32, lds_pad=8, vec_width=4, isa_path="mfma_f16")
     if a.startswith("apple"):
         return GemmTileConfig(bm=64, bn=64, bk=32, lds_pad=4, vec_width=4, isa_path="simdgroup_f16")
+    if a.startswith(("sm_60", "sm_61")):
+        return GemmTileConfig(bm=64, bn=64, bk=16, lds_pad=4, vec_width=4, isa_path="fp32")
     if a.startswith(("sm_90", "sm_100", "sm_103", "sm_120")):
         return GemmTileConfig(bm=128, bn=128, bk=64, lds_pad=8, vec_width=4, isa_path="mma_sync_tc")
     return GemmTileConfig(bm=128, bn=64, bk=32, lds_pad=8, vec_width=4, isa_path="mma_sync_tc")

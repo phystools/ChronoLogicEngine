@@ -27,6 +27,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
@@ -52,10 +53,12 @@ struct ShimContext {
 };
 
 struct ShimState {
-    std::mutex                                         mu;
-    std::unique_ptr<gpu_sim::GpuBackend>               backend;
-    std::vector<std::unique_ptr<gpu_sim::GpuBackend>>  retired_backends;
-    std::atomic<gpu_sim::GpuBackend*>                  fast_backend{nullptr};
+    std::mutex                                                       mu;
+    std::unordered_map<int, std::unique_ptr<gpu_sim::GpuBackend>>    backends_by_dev;
+    std::unordered_map<int, std::string>                             device_names;
+    gpu_sim::GpuBackend*                                             backend = nullptr;
+    std::atomic<gpu_sim::GpuBackend*>                                fast_backend{nullptr};
+    void*                                                            current_ctx = nullptr;
     chrono::winqueue::ScopedWinHighResTimer     hires_timer{0u}; // acquired on init
     bool                                        initialized = false;
     int                                         active_device = 0;
@@ -104,14 +107,6 @@ int ensure_backend_locked(ShimState& st, int req_dev) {
     if (st.backend && st.initialized && (req_dev < 0 || req_dev == st.active_device)) {
         return kErrSuccess;
     }
-    if (st.backend) {
-        st.fast_backend.store(nullptr, std::memory_order_release);
-        st.retired_backends.push_back(std::move(st.backend));
-        st.initialized = false;
-    }
-    std::string pref = get_env_str("CHRONO_SHIM_BACKEND");
-    if (pref.empty()) pref = get_env_str("CHRONO_BACKEND");
-    if (pref.empty()) pref = "auto";
 
     int target_dev = req_dev;
     if (target_dev < 0) {
@@ -119,12 +114,31 @@ int ensure_backend_locked(ShimState& st, int req_dev) {
         if (!dev_env.empty()) target_dev = std::atoi(dev_env.c_str());
     }
 
+    if (target_dev >= 0) {
+        auto it = st.backends_by_dev.find(target_dev);
+        if (it != st.backends_by_dev.end() && it->second) {
+            st.backend = it->second.get();
+            st.active_device = target_dev;
+            auto nit = st.device_names.find(target_dev);
+            st.device_name = (nit != st.device_names.end()) ? nit->second : st.backend->device_profile().device_name;
+            (void)st.backend->set_current_context();
+            st.initialized = true;
+            st.last_error.clear();
+            st.fast_backend.store(st.backend, std::memory_order_release);
+            return kErrSuccess;
+        }
+    }
+
+    std::string pref = get_env_str("CHRONO_SHIM_BACKEND");
+    if (pref.empty()) pref = get_env_str("CHRONO_BACKEND");
+    if (pref.empty()) pref = "auto";
+
     std::string dev_name;
     std::string err;
     auto b = gpu_sim::create_gpu_backend(pref, target_dev, dev_name, err);
     if (!b) {
         st.last_error = err.empty() ? "No supported GPU backend available" : err;
-        st.device_count = 0;
+        if (!st.initialized) st.device_count = 0;
         return kErrNoDevice;
     }
 
@@ -132,18 +146,22 @@ int ensure_backend_locked(ShimState& st, int req_dev) {
         st.hires_timer.acquire(1u);
     }
 
-    st.backend = std::move(b);
+    const int actual_dev = (target_dev >= 0) ? target_dev : 0;
+    gpu_sim::GpuBackend* raw_b = b.get();
+    st.backends_by_dev[actual_dev] = std::move(b);
+    st.device_names[actual_dev] = dev_name;
+    st.backend = raw_b;
     st.device_name = dev_name;
-    st.active_device = (target_dev >= 0) ? target_dev : 0;
+    st.active_device = actual_dev;
     st.initialized = true;
     st.last_error.clear();
 
     if (std::strcmp(st.backend->backend_name(), "rocm") == 0) {
         st.device_count = query_rocm_device_count_if_loaded();
-    } else {
+    } else if (st.device_count <= 0) {
         st.device_count = 1;
     }
-    st.fast_backend.store(st.backend.get(), std::memory_order_release);
+    st.fast_backend.store(st.backend, std::memory_order_release);
     return kErrSuccess;
 }
 
@@ -157,7 +175,7 @@ gpu_sim::GpuBackend* get_ready_backend() {
     if (!st.backend) {
         if (ensure_backend_locked(st, -1) != kErrSuccess) return nullptr;
     }
-    return st.backend.get();
+    return st.backend;
 }
 
 } // namespace
@@ -243,6 +261,7 @@ CHRONO_SHIM_API int cuCtxCreate_v2(void** pctx, unsigned int flags, int dev) {
     if (rc != kErrSuccess) return rc;
     auto* ctx = new (std::nothrow) ShimContext{ st.active_device };
     if (!ctx) return kErrOutOfMemory;
+    st.current_ctx = ctx;
     *pctx = ctx;
     return kErrSuccess;
 }
@@ -251,8 +270,36 @@ CHRONO_SHIM_API int cuCtxCreate(void** pctx, unsigned int flags, int dev) {
     return cuCtxCreate_v2(pctx, flags, dev);
 }
 
+CHRONO_SHIM_API int cuCtxSetCurrent(void* ctx) {
+    ShimState& st = shim_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (!ctx) {
+        st.current_ctx = nullptr;
+        if (st.backend) (void)st.backend->set_current_context();
+        return kErrSuccess;
+    }
+    auto* sc = static_cast<ShimContext*>(ctx);
+    int rc = ensure_backend_locked(st, sc->device_id);
+    if (rc != kErrSuccess) return rc;
+    st.current_ctx = ctx;
+    return (st.backend && st.backend->set_current_context()) ? kErrSuccess : kErrUnknown;
+}
+
+CHRONO_SHIM_API int cuCtxGetCurrent(void** pctx) {
+    if (!pctx) return kErrInvalidValue;
+    ShimState& st = shim_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    *pctx = st.current_ctx;
+    return kErrSuccess;
+}
+
 CHRONO_SHIM_API int cuCtxDestroy_v2(void* ctx) {
     if (!ctx) return kErrInvalidValue;
+    ShimState& st = shim_state();
+    {
+        std::lock_guard<std::mutex> lk(st.mu);
+        if (st.current_ctx == ctx) st.current_ctx = nullptr;
+    }
     delete static_cast<ShimContext*>(ctx);
     return kErrSuccess;
 }
@@ -381,12 +428,11 @@ CHRONO_SHIM_API int cuLaunchKernel(
 }
 
 CHRONO_SHIM_API int cuStreamCreate(void** phStream, unsigned int flags) {
-    (void)flags;
     if (!phStream) return kErrInvalidValue;
     gpu_sim::GpuBackend* b = get_ready_backend();
     if (!b) return kErrNotInitialized;
     void* s = nullptr;
-    if (!b->create_stream(s)) return kErrUnknown;
+    if (!b->create_stream_with_flags(s, flags)) return kErrUnknown;
     *phStream = s;
     return kErrSuccess;
 }
@@ -460,8 +506,31 @@ CHRONO_SHIM_API int cuMemAllocHost_v2(void** pp, size_t bytesize) {
 }
 
 CHRONO_SHIM_API int cuMemHostAlloc(void** pp, size_t bytesize, unsigned int flags) {
-    (void)flags;
+    if (!pp || bytesize == 0u) return kErrInvalidValue;
+    gpu_sim::GpuBackend* b = get_ready_backend();
+    if (!b) return kErrNotInitialized;
+    if ((flags & 0x02u /*CU_MEMHOSTALLOC_DEVICEMAP*/) != 0u) {
+        void* hp = nullptr;
+        void* dp = nullptr;
+        if (!b->malloc_mapped(hp, dp, bytesize, flags) || !hp) return kErrOutOfMemory;
+        *pp = hp;
+        return kErrSuccess;
+    }
     return cuMemAllocHost_v2(pp, bytesize);
+}
+
+CHRONO_SHIM_API int cuMemHostGetDevicePointer_v2(uint64_t* pdptr, void* p, unsigned int flags) {
+    if (!pdptr || !p) return kErrInvalidValue;
+    gpu_sim::GpuBackend* b = get_ready_backend();
+    if (!b) return kErrNotInitialized;
+    void* dp = nullptr;
+    if (!b->host_get_device_pointer(p, dp, flags) || !dp) return kErrUnknown;
+    *pdptr = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(dp));
+    return kErrSuccess;
+}
+
+CHRONO_SHIM_API int cuMemHostGetDevicePointer(uint64_t* pdptr, void* p, unsigned int flags) {
+    return cuMemHostGetDevicePointer_v2(pdptr, p, flags);
 }
 
 CHRONO_SHIM_API int cuMemFreeHost(void* p) {
@@ -812,6 +881,13 @@ CHRONO_SHIM_API int hipStreamSynchronize(void* stream) {
 CHRONO_SHIM_API int hipDeviceSynchronize(void) { return cuStreamSynchronize(nullptr); }
 CHRONO_SHIM_API int hipHostMalloc(void** ptr, size_t size, unsigned int flags) { return cuMemHostAlloc(ptr, size, flags); }
 CHRONO_SHIM_API int hipHostFree(void* ptr) { return cuMemFreeHost(ptr); }
+CHRONO_SHIM_API int hipHostGetDevicePointer(void** devPtr, void* hstPtr, unsigned int flags) {
+    if (!devPtr || !hstPtr) return kErrInvalidValue;
+    uint64_t dp = 0ull;
+    int rc = cuMemHostGetDevicePointer_v2(&dp, hstPtr, flags);
+    if (rc == kErrSuccess) *devPtr = reinterpret_cast<void*>(static_cast<uintptr_t>(dp));
+    return rc;
+}
 CHRONO_SHIM_API int hipMemcpyAsync(void* dst, const void* src, size_t sizeBytes, int kind, void* stream) {
     return cudaMemcpyAsync(dst, src, sizeBytes, kind, stream);
 }
@@ -886,6 +962,57 @@ CHRONO_SHIM_API int chrono_shim_backend_info(ChronoShimBackendInfo* out_info) {
     chrono::winqueue::copy_cstr(out_info->last_error, sizeof(out_info->last_error), st.last_error.c_str());
     if (st.backend) {
         const auto p = st.backend->device_profile();
+        out_info->num_multiprocessors = p.num_multiprocessors;
+        out_info->wave_size = p.wave_size;
+        out_info->total_vram_bytes = p.total_vram_bytes;
+        chrono::winqueue::copy_cstr(out_info->backend, sizeof(out_info->backend), p.backend);
+        chrono::winqueue::copy_cstr(out_info->device_name, sizeof(out_info->device_name), p.device_name);
+        chrono::winqueue::copy_cstr(out_info->arch_name, sizeof(out_info->arch_name), p.arch_name);
+        chrono::winqueue::copy_cstr(out_info->blas_name, sizeof(out_info->blas_name), p.blas_name);
+    }
+    return kErrSuccess;
+}
+
+CHRONO_SHIM_API int chrono_shim_backend_info_device(int device_id, ChronoShimBackendInfo* out_info) {
+    if (!out_info) return kErrInvalidValue;
+    if (device_id < 0) return chrono_shim_backend_info(out_info);
+    std::memset(out_info, 0, sizeof(*out_info));
+    ShimState& st = shim_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+
+    gpu_sim::GpuBackend* target_b = nullptr;
+    auto it = st.backends_by_dev.find(device_id);
+    if (it != st.backends_by_dev.end() && it->second) {
+        target_b = it->second.get();
+    } else {
+        std::string pref = get_env_str("CHRONO_SHIM_BACKEND");
+        if (pref.empty()) pref = get_env_str("CHRONO_BACKEND");
+        if (pref.empty()) pref = "auto";
+        std::string dev_name;
+        std::string err;
+        auto b = gpu_sim::create_gpu_backend(pref, device_id, dev_name, err);
+        if (!b) {
+            out_info->initialized = 0;
+            out_info->device_id = device_id;
+            out_info->device_count = st.device_count;
+            chrono::winqueue::copy_cstr(out_info->last_error, sizeof(out_info->last_error), err.c_str());
+            return kErrNoDevice;
+        }
+        target_b = b.get();
+        st.backends_by_dev[device_id] = std::move(b);
+        st.device_names[device_id] = dev_name;
+        if (st.backend) {
+            // Preserve previously active device context on caller thread
+            (void)st.backend->set_current_context();
+        }
+    }
+
+    out_info->initialized = 1;
+    out_info->device_id = device_id;
+    out_info->device_count = (st.device_count > 0) ? st.device_count : static_cast<int32_t>(st.backends_by_dev.size());
+    out_info->high_res_timer_active = st.hires_timer.active() ? 1 : 0;
+    if (target_b) {
+        const auto p = target_b->device_profile();
         out_info->num_multiprocessors = p.num_multiprocessors;
         out_info->wave_size = p.wave_size;
         out_info->total_vram_bytes = p.total_vram_bytes;
@@ -995,8 +1122,10 @@ CHRONO_SHIM_API int chrono_shim_shutdown(void) {
     ShimState& st = shim_state();
     std::lock_guard<std::mutex> lk(st.mu);
     st.fast_backend.store(nullptr, std::memory_order_release);
-    st.backend.reset();
-    st.retired_backends.clear();
+    st.backend = nullptr;
+    st.current_ctx = nullptr;
+    st.backends_by_dev.clear();
+    st.device_names.clear();
     st.hires_timer.release();
     st.initialized = false;
     st.device_count = 0;

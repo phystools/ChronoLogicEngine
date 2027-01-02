@@ -1,27 +1,22 @@
 // gpu_ml_ops.gpu — Chrono v4.2 General-Purpose Single-Pass, Zero-Copy, Minimal-R/W ML/AI Kernels
 //
-// Single-source portable NVIDIA CUDA (sm_75..sm_120) + AMD ROCm HIP (gfx1032..gfx942).
+// Single-source portable NVIDIA CUDA (sm_60..sm_120) + AMD ROCm HIP (gfx803..gfx1201).
 // Exact 1:1 ABI mirror in `metal/gpu_ml_ops.metal` (Apple Silicon Metal 3/4).
 //
 // Design invariants:
 //   - Single-pass global memory access (register-cached row stripes for D/C <= 1024)
-//   - Zero 1/64-rate FP64 stalls on workstation Blackwell sm_120, Ada sm_89, Ampere sm_86, RDNA
+//   - Zero 1/64-rate FP64 stalls on workstation Blackwell sm_120, Ada sm_89, Ampere sm_86, Pascal sm_61, RDNA
 //   - Exact IEEE-754 RNE BF16/FP16 conversion without --use_fast_math
 //   - Zero-atomic warp-ballot bit-packing & sparse flip logging
 //   - <= 32 KB static shared memory (fits CUDA, ROCm, and Apple Metal 32 KB threadgroup cap!)
-//   - 0 bytes register spill across sm_75, sm_80, sm_89, sm_90, sm_100, sm_120 & gfx1032.
+//   - 0 bytes register spill across sm_60..sm_120 & gfx803..gfx1201.
 
 #include "gpu_compat.h"
 
 namespace {
 
 GPU_DEVICE uint32_t cml_subwarp32_ballot(bool pred) {
-#if GPU_BACKEND_HIP && (GPU_WAVE_SIZE == 64)
-    uint64_t m = static_cast<uint64_t>(__ballot(pred));
-    return static_cast<uint32_t>((m >> (threadIdx.x & 32u)) & 0xFFFFFFFFull);
-#else
     return GPU_WAVE_BALLOT_U32(pred);
-#endif
 }
 
 GPU_DEVICE float cml_subwarp32_sum(float v) {
@@ -2483,9 +2478,13 @@ GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_aniso_depth_cond_f32(
 //     using cond[B, 4, H, W] (N, S, E, W), optional z_meas[B, H, W], optional
 //     valid_mask[B, H, W], data fidelity weight lambda_data, and optional
 //     quadratic quantization-envelope clamp (env_abs + env_quad * z_meas^2).
-//     In-place (depth_out == depth_in) dispatches 100%-active packed parity lanes
-//     (ceil(half_n/256) blocks); out-of-place copies inactive parity verbatim.
-//     Block: (256, 1, 1), 0 B LDS, ABI: "PPPPPUUUUUUU"
+//     - Supports BOTH 2D (16, 16, 1) L1-coherent checkerboard tiles
+//       (grid = (ceil(((W+1)/2)/16), ceil(H/16), B)) AND legacy 1D (256, 1, 1)
+//       launches seamlessly via `blockDim.y > 1u`.
+//     - Exact `lock_valid` mode when `lambda_data < 0.0f`: valid measured pixels
+//       hold `z_meas` bit-exact (0.0000 mm drift), and an LDS `s_has_hole` early-exit
+//       skips hole-free tiles in 1 cycle (zero extra barriers when `lambda_data >= 0`).
+//     Block: (16, 16, 1) or (256, 1, 1), 4 B LDS, ABI: "PPPPPUUUUUUU"
 // ----------------------------------------------------------------------------
 GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_aniso_depth_rbsor_f32(
     const float* depth_in,
@@ -2504,9 +2503,11 @@ GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_aniso_depth_rbsor_f32(
     if (!depth_in || !cond || !depth_out || H == 0u || W == 0u) return;
     const uint32_t hw32 = H * W;
     const uint32_t p = parity & 1u;
-    const uint32_t tid32 = blockIdx.x * 256u + threadIdx.x;
+    const bool is_2d = (blockDim.y > 1u);
+    const bool in_place = (static_cast<const float*>(depth_out) == depth_in);
+    const bool lock_valid = (lambda_data < 0.0f);
     const uint64_t hw = static_cast<uint64_t>(hw32);
-    const uint64_t b = static_cast<uint64_t>(blockIdx.y);
+    const uint64_t b = is_2d ? static_cast<uint64_t>(blockIdx.z) : static_cast<uint64_t>(blockIdx.y);
 
     const float* d_in  = depth_in + b * hw;
     float*       d_out = depth_out + b * hw;
@@ -2514,35 +2515,96 @@ GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_aniso_depth_rbsor_f32(
     const float* zm_in = z_meas ? (z_meas + b * hw) : nullptr;
     const float* vm_in = valid_mask ? (valid_mask + b * hw) : nullptr;
 
+    GPU_SHARED uint32_t s_has_hole;
+
     uint32_t idx = 0u;
     uint32_t y = 0u;
     uint32_t x = 0u;
+    bool in_bounds = false;
+    uint32_t ltid = threadIdx.x;
 
-    const bool in_place = (static_cast<const float*>(depth_out) == depth_in);
-    if (in_place) {
-        if ((W & 1u) == 0u) {
-            const uint32_t half_w = W >> 1;
-            const uint32_t half_n = H * half_w;
-            if (tid32 >= half_n) return;
-            y = tid32 / half_w;
-            const uint32_t k = tid32 - y * half_w;
-            x = (k << 1) + ((y ^ p) & 1u);
+    if (is_2d) {
+        ltid = threadIdx.y * blockDim.x + threadIdx.x;
+        const uint32_t col_half = blockIdx.x * blockDim.x + threadIdx.x;
+        y = blockIdx.y * blockDim.y + threadIdx.y;
+        const uint32_t x_par = (y + p) & 1u;
+        x = (col_half << 1) + x_par;
+        in_bounds = (y < H) && (x < W);
+        if (in_bounds) {
             idx = y * W + x;
-        } else {
-            idx = (tid32 << 1) + p;
-            if (idx >= hw32) return;
-            y = idx / W;
-            x = idx - y * W;
+        }
+        if (!in_place) {
+            const uint32_t x_other = (col_half << 1) + (x_par ^ 1u);
+            if (y < H && x_other < W) {
+                const uint32_t idx_o = y * W + x_other;
+                d_out[idx_o] = d_in[idx_o];
+            }
         }
     } else {
-        if (tid32 >= hw32) return;
-        idx = tid32;
-        y = idx / W;
-        x = idx - y * W;
-        if (((y + x) & 1u) != p) {
-            d_out[idx] = d_in[idx];
+        const uint32_t tid32 = blockIdx.x * 256u + threadIdx.x;
+        if (in_place) {
+            if ((W & 1u) == 0u) {
+                const uint32_t half_w = W >> 1;
+                const uint32_t half_n = H * half_w;
+                if (tid32 < half_n) {
+                    y = tid32 / half_w;
+                    const uint32_t k = tid32 - y * half_w;
+                    x = (k << 1) + ((y + p) & 1u);
+                    idx = y * W + x;
+                    in_bounds = true;
+                }
+            } else {
+                const uint32_t cand = (tid32 << 1) + p;
+                if (cand < hw32) {
+                    idx = cand;
+                    y = idx / W;
+                    x = idx - y * W;
+                    in_bounds = true;
+                }
+            }
+        } else {
+            if (tid32 < hw32) {
+                idx = tid32;
+                y = idx / W;
+                x = idx - y * W;
+                if (((y + x) & 1u) == p) {
+                    in_bounds = true;
+                } else {
+                    d_out[idx] = d_in[idx];
+                }
+            }
+        }
+    }
+
+    float zm = 0.0f;
+    float vm = 1.0f;
+    bool z_ok = false;
+    bool z_valid = false;
+    if (in_bounds && zm_in) {
+        zm = zm_in[idx];
+        z_ok = GPU_FINITE(zm) && (zm > 0.0f);
+        if (vm_in) {
+            vm = GPU_FMAXF(vm_in[idx], 0.0f);
+        }
+        z_valid = z_ok && (vm_in == nullptr || vm >= 0.5f);
+    }
+
+    if (lock_valid) {
+        if (ltid == 0u) s_has_hole = 0u;
+        GPU_LDS_BARRIER();
+        if (in_bounds && !z_valid) s_has_hole = 1u;
+        GPU_LDS_BARRIER();
+        if (!s_has_hole) {
+            if (in_bounds && (!in_place || d_in[idx] != zm)) d_out[idx] = zm;
             return;
         }
+        if (!in_bounds) return;
+        if (z_valid) {
+            d_out[idx] = zm;
+            return;
+        }
+    } else {
+        if (!in_bounds) return;
     }
 
     float num = 0.0f;
@@ -2580,20 +2642,10 @@ GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_aniso_depth_rbsor_f32(
         }
     }
 
-    float zm = 0.0f;
-    float vm = 1.0f;
-    bool z_ok = false;
-    if (zm_in) {
-        zm = zm_in[idx];
-        z_ok = GPU_FINITE(zm) && (zm > 0.0f);
-        if (vm_in) {
-            vm = GPU_FMAXF(vm_in[idx], 0.0f);
-        }
-        if (z_ok && vm > 0.0f && lambda_data > 0.0f) {
-            const float lam = lambda_data * vm;
-            num = GPU_FMAF(lam, zm, num);
-            den += lam;
-        }
+    if (zm_in && z_ok && vm > 0.0f && lambda_data > 0.0f) {
+        const float lam = lambda_data * vm;
+        num = GPU_FMAF(lam, zm, num);
+        den += lam;
     }
 
     const float d0 = d_in[idx];
@@ -2604,7 +2656,7 @@ GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_aniso_depth_rbsor_f32(
         d_new = d0_ok ? GPU_FMAF(omega, d_gs - d0, d0) : d_gs;
     }
 
-    if (zm_in && z_ok && (vm_in == nullptr || vm >= 0.5f) && (env_abs > 0.0f || env_quad > 0.0f)) {
+    if (zm_in && z_valid && (env_abs > 0.0f || env_quad > 0.0f)) {
         const float env = GPU_FMAXF(GPU_FMAF(env_quad, zm * zm, env_abs), 0.0f);
         d_new = gpu_clampf(d_new, zm - env, zm + env);
     }
@@ -2689,4 +2741,473 @@ GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_depth_normals_f32(
     n_out[idx]             = rx * inv_norm;
     n_out[hw + idx]        = ry * inv_norm;
     n_out[2ull * hw + idx] = -inv_norm;
+}
+
+namespace {
+
+GPU_DEVICE float cml_rgb_u8_sqdist(
+    const uint8_t* GPU_RESTRICT rgb_base,
+    uint64_t idx0,
+    uint64_t idx1)
+{
+    const uint64_t o0 = idx0 * 3ull;
+    const uint64_t o1 = idx1 * 3ull;
+    const float dr = static_cast<float>(rgb_base[o1])        - static_cast<float>(rgb_base[o0]);
+    const float dg = static_cast<float>(rgb_base[o1 + 1ull]) - static_cast<float>(rgb_base[o0 + 1ull]);
+    const float db = static_cast<float>(rgb_base[o1 + 2ull]) - static_cast<float>(rgb_base[o0 + 2ull]);
+    return GPU_FMAF(dr, dr, GPU_FMAF(dg, dg, db * db));
+}
+
+GPU_DEVICE float cml_joint_depth_energy(
+    float z0,
+    bool ok0,
+    const float* GPU_RESTRICT d_base,
+    const float* GPU_RESTRICT v_base,
+    uint32_t idx_n,
+    float d_abs_m,
+    float d_rel)
+{
+    if (!ok0) return 0.0f;
+    const float zn = d_base[idx_n];
+    const bool okn = GPU_FINITE(zn) && (zn > 0.0f) && (v_base == nullptr || v_base[idx_n] >= 0.5f);
+    if (!okn) return 0.0f;
+    const float z_ref = GPU_FMINF(z0, zn);
+    const float sig = GPU_FMAXF(d_abs_m, d_rel * z_ref);
+    if (sig <= 1e-12f) return 0.0f;
+    const float dd = (zn - z0) / sig;
+    return dd * dd;
+}
+
+GPU_DEVICE float cml_geo_step_cost(
+    float r0, float g0, float b0,
+    float r1, float g1, float b1,
+    float rw, float sp)
+{
+    if (rw <= 0.0f) return sp;
+    const float dr = r1 - r0;
+    const float dg = g1 - g0;
+    const float db = b1 - b0;
+    constexpr float kInv255Sq = 1.0f / 65025.0f;
+    const float sq = GPU_FMAF(dr, dr, GPU_FMAF(dg, dg, db * db)) * kInv255Sq;
+    return GPU_FMAF(rw, GPU_SQRTF(sq), sp);
+}
+
+} // namespace
+
+// ----------------------------------------------------------------------------
+// 31. O(HW) Fused uint8 RGB + Optional Joint Depth-Discontinuity Conductivities
+//     Computes 4-neighbor Perona-Malik conductivities out_cond[B, 4, H, W]
+//     (N, S, E, W) directly from uint8 rgb_u8[B, H, W, 3] (normalized /255.0f)
+//     plus optional symmetric depth-jump term:
+//       e_d = ((z_n - z_0) / max(d_abs_m, d_rel * min(z_0, z_n)))^2
+//     whenever (d_abs_m > 0 || d_rel > 0) and both neighbor pixels are valid.
+//     Out-of-bounds image borders are strictly 0.0f (Neumann BC); interior
+//     edges are clamped below at max(min_cond, 0.0f).
+//     Grid: (ceil(H*W/256), B, 1) [also supports 2D (16,16,1) or flat 1D],
+//     Block: (256, 1, 1), 0 B LDS, ABI: "PPPPUUUUUUU"
+// ----------------------------------------------------------------------------
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(256) void chrono_ml_aniso_depth_cond_u8_joint_f32(
+    const uint8_t* GPU_RESTRICT rgb_u8,
+    const float*   GPU_RESTRICT depth_in,
+    const float*   GPU_RESTRICT valid_m,
+    float*         GPU_RESTRICT out_cond,
+    uint32_t B,
+    uint32_t H,
+    uint32_t W,
+    float    inv_rgb_sigma2,
+    float    d_abs_m,
+    float    d_rel,
+    float    min_cond)
+{
+    if (!rgb_u8 || !out_cond || B == 0u || H == 0u || W == 0u) return;
+    const uint32_t hw32 = H * W;
+    uint32_t b32 = 0u;
+    uint32_t idx = 0u;
+    uint32_t y = 0u;
+    uint32_t x = 0u;
+
+    if (blockDim.y > 1u) {
+        x = blockIdx.x * blockDim.x + threadIdx.x;
+        y = blockIdx.y * blockDim.y + threadIdx.y;
+        b32 = blockIdx.z;
+        if (b32 >= B || y >= H || x >= W) return;
+        idx = y * W + x;
+    } else if (gridDim.y > 1u) {
+        idx = blockIdx.x * 256u + threadIdx.x;
+        b32 = blockIdx.y;
+        if (b32 >= B || idx >= hw32) return;
+        y = idx / W;
+        x = idx - y * W;
+    } else if (gridDim.z > 1u) {
+        idx = blockIdx.x * 256u + threadIdx.x;
+        b32 = blockIdx.z;
+        if (b32 >= B || idx >= hw32) return;
+        y = idx / W;
+        x = idx - y * W;
+    } else {
+        const uint64_t g = static_cast<uint64_t>(blockIdx.x) * 256ull + static_cast<uint64_t>(threadIdx.x);
+        const uint64_t total = static_cast<uint64_t>(B) * static_cast<uint64_t>(hw32);
+        if (g >= total) return;
+        b32 = static_cast<uint32_t>(g / static_cast<uint64_t>(hw32));
+        idx = static_cast<uint32_t>(g - static_cast<uint64_t>(b32) * static_cast<uint64_t>(hw32));
+        y = idx / W;
+        x = idx - y * W;
+    }
+
+    const uint64_t hw = static_cast<uint64_t>(hw32);
+    const uint64_t b = static_cast<uint64_t>(b32);
+    const uint8_t* rgb_base = rgb_u8 + b * hw * 3ull;
+    const float*   d_base   = depth_in ? (depth_in + b * hw) : nullptr;
+    const float*   v_base   = valid_m  ? (valid_m  + b * hw) : nullptr;
+    float*         c_out    = out_cond + b * 4ull * hw;
+
+    const bool has_n = (y > 0u);
+    const bool has_s = (y + 1u < H);
+    const bool has_e = (x + 1u < W);
+    const bool has_w = (x > 0u);
+
+    const bool use_depth = (d_base != nullptr) && (d_abs_m > 0.0f || d_rel > 0.0f);
+    float z0 = 0.0f;
+    bool ok0 = false;
+    if (use_depth) {
+        z0 = d_base[idx];
+        ok0 = GPU_FINITE(z0) && (z0 > 0.0f) && (v_base == nullptr || v_base[idx] >= 0.5f);
+    }
+
+    const float rgb_scale = inv_rgb_sigma2 * (1.0f / 65025.0f);
+    const float floor_c = GPU_FMAXF(min_cond, 0.0f);
+
+    float cN = 0.0f;
+    if (has_n) {
+        const uint32_t idx_n = idx - W;
+        float e = cml_rgb_u8_sqdist(rgb_base, idx, idx_n) * rgb_scale;
+        if (use_depth) e += cml_joint_depth_energy(z0, ok0, d_base, v_base, idx_n, d_abs_m, d_rel);
+        cN = GPU_FMAXF(GPU_EXPF(-e), floor_c);
+    }
+
+    float cS = 0.0f;
+    if (has_s) {
+        const uint32_t idx_s = idx + W;
+        float e = cml_rgb_u8_sqdist(rgb_base, idx, idx_s) * rgb_scale;
+        if (use_depth) e += cml_joint_depth_energy(z0, ok0, d_base, v_base, idx_s, d_abs_m, d_rel);
+        cS = GPU_FMAXF(GPU_EXPF(-e), floor_c);
+    }
+
+    float cE = 0.0f;
+    if (has_e) {
+        const uint32_t idx_e = idx + 1u;
+        float e = cml_rgb_u8_sqdist(rgb_base, idx, idx_e) * rgb_scale;
+        if (use_depth) e += cml_joint_depth_energy(z0, ok0, d_base, v_base, idx_e, d_abs_m, d_rel);
+        cE = GPU_FMAXF(GPU_EXPF(-e), floor_c);
+    }
+
+    float cW = 0.0f;
+    if (has_w) {
+        const uint32_t idx_w = idx - 1u;
+        float e = cml_rgb_u8_sqdist(rgb_base, idx, idx_w) * rgb_scale;
+        if (use_depth) e += cml_joint_depth_energy(z0, ok0, d_base, v_base, idx_w, d_abs_m, d_rel);
+        cW = GPU_FMAXF(GPU_EXPF(-e), floor_c);
+    }
+
+    c_out[idx]             = cN;
+    c_out[hw + idx]        = cS;
+    c_out[2ull * hw + idx] = cE;
+    c_out[3ull * hw + idx] = cW;
+}
+
+// ----------------------------------------------------------------------------
+// 32. O(HW) Coalesced Bidirectional Horizontal Geodesic Depth Scan
+//     Grid: (H, B, 1), Block: (64, 1, 1) — 2x 32-lane subwarps per row:
+//       - Subwarp 0 (lanes 0..31) sweeps L->R in 32-pixel coalesced tiles using
+//         a 5-step Hillis-Steele segment-max valid index + cumulative geodesic cost.
+//       - Subwarp 1 (lanes 32..63) sweeps R->L in 32-pixel coalesced tiles using
+//         a 5-step Hillis-Steele segment-min valid index + suffix geodesic cost.
+//       - Merges lower-cost direction into out_depth and optional out_cost.
+//     16,768 B static LDS (<= 32 KB), 100% lane-active on Wave32 & Wave64,
+//     100% warp-convergent on Pascal sm_6x, in-place safe, ABI: "PPPPPUUUUU"
+// ----------------------------------------------------------------------------
+GPU_GLOBAL GPU_LAUNCH_BOUNDS(64) void chrono_ml_geodesic_scan_h_f32(
+    const float*   GPU_RESTRICT depth_in,
+    const uint8_t* GPU_RESTRICT rgb_u8,
+    const float*   GPU_RESTRICT valid_m,
+    float*         GPU_RESTRICT out_depth,
+    float*         GPU_RESTRICT out_cost,
+    uint32_t B,
+    uint32_t H,
+    uint32_t W,
+    float    rgb_weight,
+    float    spatial_step)
+{
+    if (!depth_in || !out_depth || B == 0u || H == 0u || W == 0u) return;
+    const uint32_t y = blockIdx.x;
+    const uint32_t b32 = blockIdx.y;
+    if (y >= H || b32 >= B) return;
+
+    constexpr uint32_t kGeoChunk    = 1024u;
+    constexpr uint32_t kGeoMaxMacro = 32u;
+    constexpr float    kGeoInf      = 1e30f;
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane32 = tid & 31u;
+    const uint32_t wid32 = tid >> 5;
+
+    const uint64_t row_off = (static_cast<uint64_t>(b32) * static_cast<uint64_t>(H) + static_cast<uint64_t>(y))
+                           * static_cast<uint64_t>(W);
+    const float*   d_row     = depth_in + row_off;
+    const uint8_t* rgb_row   = rgb_u8   ? (rgb_u8 + row_off * 3ull) : nullptr;
+    const float*   vm_row    = valid_m  ? (valid_m + row_off) : nullptr;
+    float*         out_d_row = out_depth + row_off;
+    float*         out_c_row = out_cost ? (out_cost + row_off) : nullptr;
+
+    const float sp     = GPU_FMAXF(spatial_step, 0.0f);
+    const float eff_rw = (rgb_row != nullptr) ? GPU_FMAXF(rgb_weight, 0.0f) : 0.0f;
+
+    GPU_SHARED float    s_dL[kGeoChunk];
+    GPU_SHARED float    s_cL[kGeoChunk];
+    GPU_SHARED float    s_dR[kGeoChunk];
+    GPU_SHARED float    s_cR[kGeoChunk];
+    GPU_SHARED float    s_rc_z[kGeoMaxMacro];
+    GPU_SHARED float    s_rc_c[kGeoMaxMacro];
+    GPU_SHARED uint32_t s_rc_rgb[kGeoMaxMacro];
+
+    const uint32_t num_macro = (W + kGeoChunk - 1u) / kGeoChunk;
+
+    // For wide rows (W > 1024), subwarp 1 pre-computes R->L macro-chunk boundary carries.
+    if (num_macro > 1u) {
+        if (wid32 == 1u) {
+            float cz = 0.0f;
+            float cc = kGeoInf;
+            int32_t chas = 0;
+            float cr = 0.0f, cg = 0.0f, cb = 0.0f;
+            for (int32_t mi = static_cast<int32_t>(num_macro) - 1; mi >= 1; --mi) {
+                const uint32_t m_start = static_cast<uint32_t>(mi) * kGeoChunk;
+                const uint32_t m_w = ((W - m_start) < kGeoChunk) ? (W - m_start) : kGeoChunk;
+                const uint32_t n_tiles = (m_w + 31u) >> 5;
+                for (int32_t ti = static_cast<int32_t>(n_tiles) - 1; ti >= 0; --ti) {
+                    const uint32_t x = m_start + static_cast<uint32_t>(ti) * 32u + lane32;
+                    const bool in_row = (x < W);
+                    const float z_raw = in_row ? d_row[x] : 0.0f;
+                    const bool v_ok = in_row && GPU_FINITE(z_raw) && (z_raw > 0.0f)
+                                   && (vm_row == nullptr || vm_row[x] >= 0.5f);
+                    float r = 0.0f, g = 0.0f, bl = 0.0f;
+                    if (in_row && eff_rw > 0.0f) {
+                        const uint64_t ro = static_cast<uint64_t>(x) * 3ull;
+                        r  = static_cast<float>(rgb_row[ro]);
+                        g  = static_cast<float>(rgb_row[ro + 1ull]);
+                        bl = static_cast<float>(rgb_row[ro + 2ull]);
+                    }
+                    const float rn_sh = GPU_SHFL_DOWN32(r, 1u);
+                    const float gn_sh = GPU_SHFL_DOWN32(g, 1u);
+                    const float bn_sh = GPU_SHFL_DOWN32(bl, 1u);
+                    const float rn = (lane32 == 31u) ? cr : rn_sh;
+                    const float gn = (lane32 == 31u) ? cg : gn_sh;
+                    const float bn = (lane32 == 31u) ? cb : bn_sh;
+                    const float step_r = (x + 1u < W) ? cml_geo_step_cost(r, g, bl, rn, gn, bn, eff_rw, sp) : 0.0f;
+                    float seg_c = v_ok ? 0.0f : step_r;
+                    float seg_z = v_ok ? z_raw : 0.0f;
+                    int32_t seg_r = v_ok ? 1 : 0;
+                    #pragma unroll
+                    for (uint32_t off = 1u; off < 32u; off <<= 1u) {
+                        const float nc = GPU_SHFL_DOWN32(seg_c, off);
+                        const float nz = GPU_SHFL_DOWN32(seg_z, off);
+                        const int32_t nr = GPU_SHFL_DOWN32(seg_r, off);
+                        if (lane32 + off < 32u && seg_r == 0) {
+                            seg_c += nc;
+                            seg_z = nz;
+                            seg_r = nr;
+                        }
+                    }
+                    float d_R = 0.0f;
+                    float c_R = kGeoInf;
+                    int32_t has_R = 0;
+                    if (seg_r != 0) {
+                        d_R = seg_z;
+                        c_R = seg_c;
+                        has_R = 1;
+                    } else if (chas != 0) {
+                        d_R = cz;
+                        c_R = cc + seg_c;
+                        has_R = 1;
+                    }
+                    cz   = GPU_SHFL_IDX32(d_R, 0u);
+                    cc   = GPU_SHFL_IDX32(c_R, 0u);
+                    chas = GPU_SHFL_IDX32(has_R, 0u);
+                    cr   = GPU_SHFL_IDX32(r, 0u);
+                    cg   = GPU_SHFL_IDX32(g, 0u);
+                    cb   = GPU_SHFL_IDX32(bl, 0u);
+                }
+                const uint32_t slot = static_cast<uint32_t>(mi - 1);
+                if (lane32 == 0u && slot < kGeoMaxMacro) {
+                    s_rc_z[slot] = cz;
+                    s_rc_c[slot] = cc;
+                    const uint32_t pk = (static_cast<uint32_t>(chas & 1) << 24)
+                                      | ((static_cast<uint32_t>(cb) & 0xFFu) << 16)
+                                      | ((static_cast<uint32_t>(cg) & 0xFFu) << 8)
+                                      | (static_cast<uint32_t>(cr) & 0xFFu);
+                    s_rc_rgb[slot] = pk;
+                }
+            }
+        }
+        GPU_LDS_BARRIER();
+    }
+
+    // Running L->R carry state for subwarp 0 across macro chunks.
+    float l_cz = 0.0f;
+    float l_cc = kGeoInf;
+    int32_t l_chas = 0;
+    float l_cr = 0.0f, l_cg = 0.0f, l_cb = 0.0f;
+
+    for (uint32_t m = 0u; m < num_macro; ++m) {
+        const uint32_t m_start = m * kGeoChunk;
+        const uint32_t m_w = ((W - m_start) < kGeoChunk) ? (W - m_start) : kGeoChunk;
+        const uint32_t n_tiles = (m_w + 31u) >> 5;
+
+        if (wid32 == 0u) {
+            for (uint32_t ti = 0u; ti < n_tiles; ++ti) {
+                const uint32_t lx = ti * 32u + lane32;
+                const uint32_t x = m_start + lx;
+                const bool in_row = (x < W);
+                const float z_raw = in_row ? d_row[x] : 0.0f;
+                const bool v_ok = in_row && GPU_FINITE(z_raw) && (z_raw > 0.0f)
+                               && (vm_row == nullptr || vm_row[x] >= 0.5f);
+                float r = 0.0f, g = 0.0f, bl = 0.0f;
+                if (in_row && eff_rw > 0.0f) {
+                    const uint64_t ro = static_cast<uint64_t>(x) * 3ull;
+                    r  = static_cast<float>(rgb_row[ro]);
+                    g  = static_cast<float>(rgb_row[ro + 1ull]);
+                    bl = static_cast<float>(rgb_row[ro + 2ull]);
+                }
+                const float rp_sh = GPU_SHFL_UP32(r, 1u);
+                const float gp_sh = GPU_SHFL_UP32(g, 1u);
+                const float bp_sh = GPU_SHFL_UP32(bl, 1u);
+                const float rp = (lane32 == 0u) ? l_cr : rp_sh;
+                const float gp = (lane32 == 0u) ? l_cg : gp_sh;
+                const float bp = (lane32 == 0u) ? l_cb : bp_sh;
+                const float step_c = (in_row && x > 0u) ? cml_geo_step_cost(rp, gp, bp, r, g, bl, eff_rw, sp) : 0.0f;
+                float seg_c = v_ok ? 0.0f : step_c;
+                float seg_z = v_ok ? z_raw : 0.0f;
+                int32_t seg_r = v_ok ? 1 : 0;
+                #pragma unroll
+                for (uint32_t off = 1u; off < 32u; off <<= 1u) {
+                    const float pc = GPU_SHFL_UP32(seg_c, off);
+                    const float pz = GPU_SHFL_UP32(seg_z, off);
+                    const int32_t pr = GPU_SHFL_UP32(seg_r, off);
+                    if (lane32 >= off && seg_r == 0) {
+                        seg_c += pc;
+                        seg_z = pz;
+                        seg_r = pr;
+                    }
+                }
+                float d_L = 0.0f;
+                float c_L = kGeoInf;
+                int32_t has_L = 0;
+                if (seg_r != 0) {
+                    d_L = seg_z;
+                    c_L = seg_c;
+                    has_L = 1;
+                } else if (l_chas != 0) {
+                    d_L = l_cz;
+                    c_L = l_cc + seg_c;
+                    has_L = 1;
+                }
+                if (in_row) {
+                    s_dL[lx] = d_L;
+                    s_cL[lx] = c_L;
+                }
+                l_cz   = GPU_SHFL_IDX32(d_L, 31u);
+                l_cc   = GPU_SHFL_IDX32(c_L, 31u);
+                l_chas = GPU_SHFL_IDX32(has_L, 31u);
+                l_cr   = GPU_SHFL_IDX32(r, 31u);
+                l_cg   = GPU_SHFL_IDX32(g, 31u);
+                l_cb   = GPU_SHFL_IDX32(bl, 31u);
+            }
+        } else {
+            float r_cz = 0.0f;
+            float r_cc = kGeoInf;
+            int32_t r_chas = 0;
+            float r_cr = 0.0f, r_cg = 0.0f, r_cb = 0.0f;
+            if ((m + 1u < num_macro) && (m < kGeoMaxMacro)) {
+                r_cz = s_rc_z[m];
+                r_cc = s_rc_c[m];
+                const uint32_t pk = s_rc_rgb[m];
+                r_chas = static_cast<int32_t>((pk >> 24) & 1u);
+                r_cb   = static_cast<float>((pk >> 16) & 0xFFu);
+                r_cg   = static_cast<float>((pk >> 8) & 0xFFu);
+                r_cr   = static_cast<float>(pk & 0xFFu);
+            }
+            for (int32_t ti = static_cast<int32_t>(n_tiles) - 1; ti >= 0; --ti) {
+                const uint32_t lx = static_cast<uint32_t>(ti) * 32u + lane32;
+                const uint32_t x = m_start + lx;
+                const bool in_row = (x < W);
+                const float z_raw = in_row ? d_row[x] : 0.0f;
+                const bool v_ok = in_row && GPU_FINITE(z_raw) && (z_raw > 0.0f)
+                               && (vm_row == nullptr || vm_row[x] >= 0.5f);
+                float r = 0.0f, g = 0.0f, bl = 0.0f;
+                if (in_row && eff_rw > 0.0f) {
+                    const uint64_t ro = static_cast<uint64_t>(x) * 3ull;
+                    r  = static_cast<float>(rgb_row[ro]);
+                    g  = static_cast<float>(rgb_row[ro + 1ull]);
+                    bl = static_cast<float>(rgb_row[ro + 2ull]);
+                }
+                const float rn_sh = GPU_SHFL_DOWN32(r, 1u);
+                const float gn_sh = GPU_SHFL_DOWN32(g, 1u);
+                const float bn_sh = GPU_SHFL_DOWN32(bl, 1u);
+                const float rn = (lane32 == 31u) ? r_cr : rn_sh;
+                const float gn = (lane32 == 31u) ? r_cg : gn_sh;
+                const float bn = (lane32 == 31u) ? r_cb : bn_sh;
+                const float step_r = (x + 1u < W) ? cml_geo_step_cost(r, g, bl, rn, gn, bn, eff_rw, sp) : 0.0f;
+                float seg_c = v_ok ? 0.0f : step_r;
+                float seg_z = v_ok ? z_raw : 0.0f;
+                int32_t seg_r = v_ok ? 1 : 0;
+                #pragma unroll
+                for (uint32_t off = 1u; off < 32u; off <<= 1u) {
+                    const float nc = GPU_SHFL_DOWN32(seg_c, off);
+                    const float nz = GPU_SHFL_DOWN32(seg_z, off);
+                    const int32_t nr = GPU_SHFL_DOWN32(seg_r, off);
+                    if (lane32 + off < 32u && seg_r == 0) {
+                        seg_c += nc;
+                        seg_z = nz;
+                        seg_r = nr;
+                    }
+                }
+                float d_R = 0.0f;
+                float c_R = kGeoInf;
+                int32_t has_R = 0;
+                if (seg_r != 0) {
+                    d_R = seg_z;
+                    c_R = seg_c;
+                    has_R = 1;
+                } else if (r_chas != 0) {
+                    d_R = r_cz;
+                    c_R = r_cc + seg_c;
+                    has_R = 1;
+                }
+                if (in_row) {
+                    s_dR[lx] = d_R;
+                    s_cR[lx] = c_R;
+                }
+                r_cz   = GPU_SHFL_IDX32(d_R, 0u);
+                r_cc   = GPU_SHFL_IDX32(c_R, 0u);
+                r_chas = GPU_SHFL_IDX32(has_R, 0u);
+                r_cr   = GPU_SHFL_IDX32(r, 0u);
+                r_cg   = GPU_SHFL_IDX32(g, 0u);
+                r_cb   = GPU_SHFL_IDX32(bl, 0u);
+            }
+        }
+        GPU_LDS_BARRIER();
+
+        for (uint32_t lx = tid; lx < m_w; lx += 64u) {
+            const float cL = s_cL[lx];
+            const float cR = s_cR[lx];
+            const bool pick_L = (cL <= cR);
+            const float best_c = pick_L ? cL : cR;
+            const float best_d = (best_c < 0.5f * kGeoInf) ? (pick_L ? s_dL[lx] : s_dR[lx]) : 0.0f;
+            const uint32_t x = m_start + lx;
+            out_d_row[x] = best_d;
+            if (out_c_row) out_c_row[x] = best_c;
+        }
+        if (m + 1u < num_macro) {
+            GPU_LDS_BARRIER();
+        }
+    }
 }

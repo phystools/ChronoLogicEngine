@@ -56,8 +56,8 @@ def test_top_level_import_version_and_backwards_compat() -> None:
     import chrono_engine
     import chronologic_engine
 
-    assert chronologic_engine.__version__ == "0.2.0"
-    assert chrono_engine.__version__ == "0.2.0"
+    assert chronologic_engine.__version__ == "0.2.1"
+    assert chrono_engine.__version__ == "0.2.1"
     assert chronologic_engine.__version__ == chrono_engine.__version__
 
     assert chronologic_engine.ChronoBLAS is chrono_engine.ChronoBLAS
@@ -88,7 +88,7 @@ def test_submodule_single_identity(submod: str) -> None:
 def test_zero_eager_torch_in_clean_subprocess() -> None:
     code = (
         "import sys, chronologic_engine; "
-        "assert chronologic_engine.__version__ == '0.2.0'; "
+        "assert chronologic_engine.__version__ == '0.2.1'; "
         "assert 'torch' not in sys.modules, 'torch was eagerly imported!'; "
         "import chronologic_engine.blas, chronologic_engine.ml_ops, "
         "chronologic_engine.vm, chronologic_engine.autotune, "

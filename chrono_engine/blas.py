@@ -263,7 +263,21 @@ def _torch_is_fp16(t: Any) -> bool:
     return dt.endswith("float16") and "bfloat16" not in dt
 
 
+def _cblas_last_error(lib: ctypes.CDLL) -> str:
+    fn = getattr(lib, "cblas_last_error", None)
+    if fn is None:
+        return ""
+    try:
+        raw = fn()
+        return raw.decode("utf-8", errors="replace") if raw else ""
+    except Exception:
+        return ""
+
+
 def _configure_cblas_lib(lib: ctypes.CDLL) -> None:
+    if hasattr(lib, "cblas_last_error"):
+        lib.cblas_last_error.argtypes = []
+        lib.cblas_last_error.restype = c_char_p
     lib.cblas_create.argtypes = [c_char_p, c_int, c_char_p]
     lib.cblas_create.restype = c_void_p
     lib.cblas_destroy.argtypes = [c_void_p]
@@ -400,8 +414,10 @@ class ChronoBLAS:
             str(mod_p).encode("utf-8"),
         )
         if not self.handle:
+            detail = _cblas_last_error(self.lib)
+            suffix = f": {detail}" if detail else ""
             raise RuntimeError(
-                f"cblas_create failed (backend={eff_backend}, device_id={device_id}, module={mod_p})"
+                f"cblas_create failed (backend={eff_backend}, device_id={device_id}, module={mod_p}){suffix}"
             )
 
         prof_c = GpuDeviceProfileC()

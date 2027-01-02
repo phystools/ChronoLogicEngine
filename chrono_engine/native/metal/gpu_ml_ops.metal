@@ -1,6 +1,6 @@
 // metal/gpu_ml_ops.metal — Chrono v4.2.3 General-Purpose Single-Pass ML/AI Kernels (Apple Metal 3/4)
 //
-// Exact 1:1 ABI mirror of `gpu_ml_ops.gpu` (30 kernels).
+// Exact 1:1 ABI mirror of `gpu_ml_ops.gpu` (32 kernels).
 // Zero C++ lambdas, zero FP64 types, <= 32 KB threadgroup memory!
 
 #include "chrono_metal_common.h"
@@ -2216,7 +2216,7 @@ kernel void chrono_ml_aniso_depth_cond_f32(
     c_out[3ul * hw + idx] = has_w ? fmax(exp(dW * neg_inv_s2), floor_c) : 0.0f;
 }
 
-// 29. O(HW) Checkerboard Red-Black SOR Anisotropic Depth Diffusion Step (0 B TG mem, ABI: "PPPPPUUUUUUU")
+// 29. O(HW) Checkerboard Red-Black SOR Anisotropic Depth Diffusion Step (4 B TG mem, ABI: "PPPPPUUUUUUU")
 kernel void chrono_ml_aniso_depth_rbsor_f32(
     const device float* depth_in    [[buffer(0)]],
     const device float* cond        [[buffer(1)]],
@@ -2230,15 +2230,20 @@ kernel void chrono_ml_aniso_depth_rbsor_f32(
     constant float&     lambda_data [[buffer(9)]],
     constant float&     env_abs     [[buffer(10)]],
     constant float&     env_quad    [[buffer(11)]],
-    uint3 tg_pos [[threadgroup_position_in_grid]],
-    uint  tid    [[thread_index_in_threadgroup]])
+    uint3 tg_pos  [[threadgroup_position_in_grid]],
+    uint3 tid3    [[thread_position_in_threadgroup]],
+    uint3 tg_size [[threads_per_threadgroup]],
+    uint  tid     [[thread_index_in_threadgroup]])
 {
     if (!depth_in || !cond || !depth_out || H == 0u || W == 0u) return;
     const uint hw32 = H * W;
     const uint p = parity & 1u;
-    const uint tid32 = tg_pos.x * 256u + tid;
+    const bool is_2d = (tg_size.y > 1u);
+    const device float* dout_ro = depth_out;
+    const bool in_place = (dout_ro == depth_in);
+    const bool lock_valid = (lambda_data < 0.0f);
     const ulong hw = static_cast<ulong>(hw32);
-    const ulong b = static_cast<ulong>(tg_pos.y);
+    const ulong b = is_2d ? static_cast<ulong>(tg_pos.z) : static_cast<ulong>(tg_pos.y);
 
     const device float* d_in  = depth_in + b * hw;
     device float*       d_out = depth_out + b * hw;
@@ -2246,36 +2251,96 @@ kernel void chrono_ml_aniso_depth_rbsor_f32(
     const device float* zm_in = z_meas ? (z_meas + b * hw) : nullptr;
     const device float* vm_in = valid_mask ? (valid_mask + b * hw) : nullptr;
 
+    threadgroup uint s_has_hole[1];
+
     uint idx = 0u;
     uint y = 0u;
     uint x = 0u;
+    bool in_bounds = false;
+    uint ltid = tid;
 
-    const device float* dout_ro = depth_out;
-    const bool in_place = (dout_ro == depth_in);
-    if (in_place) {
-        if ((W & 1u) == 0u) {
-            const uint half_w = W >> 1;
-            const uint half_n = H * half_w;
-            if (tid32 >= half_n) return;
-            y = tid32 / half_w;
-            const uint k = tid32 - y * half_w;
-            x = (k << 1) + ((y ^ p) & 1u);
+    if (is_2d) {
+        ltid = tid3.y * tg_size.x + tid3.x;
+        const uint col_half = tg_pos.x * tg_size.x + tid3.x;
+        y = tg_pos.y * tg_size.y + tid3.y;
+        const uint x_par = (y + p) & 1u;
+        x = (col_half << 1) + x_par;
+        in_bounds = (y < H) && (x < W);
+        if (in_bounds) {
             idx = y * W + x;
-        } else {
-            idx = (tid32 << 1) + p;
-            if (idx >= hw32) return;
-            y = idx / W;
-            x = idx - y * W;
+        }
+        if (!in_place) {
+            const uint x_other = (col_half << 1) + (x_par ^ 1u);
+            if (y < H && x_other < W) {
+                const uint idx_o = y * W + x_other;
+                d_out[idx_o] = d_in[idx_o];
+            }
         }
     } else {
-        if (tid32 >= hw32) return;
-        idx = tid32;
-        y = idx / W;
-        x = idx - y * W;
-        if (((y + x) & 1u) != p) {
-            d_out[idx] = d_in[idx];
+        const uint tid32 = tg_pos.x * 256u + tid;
+        if (in_place) {
+            if ((W & 1u) == 0u) {
+                const uint half_w = W >> 1;
+                const uint half_n = H * half_w;
+                if (tid32 < half_n) {
+                    y = tid32 / half_w;
+                    const uint k = tid32 - y * half_w;
+                    x = (k << 1) + ((y + p) & 1u);
+                    idx = y * W + x;
+                    in_bounds = true;
+                }
+            } else {
+                const uint cand = (tid32 << 1) + p;
+                if (cand < hw32) {
+                    idx = cand;
+                    y = idx / W;
+                    x = idx - y * W;
+                    in_bounds = true;
+                }
+            }
+        } else {
+            if (tid32 < hw32) {
+                idx = tid32;
+                y = idx / W;
+                x = idx - y * W;
+                if (((y + x) & 1u) == p) {
+                    in_bounds = true;
+                } else {
+                    d_out[idx] = d_in[idx];
+                }
+            }
+        }
+    }
+
+    float zm = 0.0f;
+    float vm = 1.0f;
+    bool z_ok = false;
+    bool z_valid = false;
+    if (in_bounds && zm_in) {
+        zm = zm_in[idx];
+        z_ok = isfinite(zm) && (zm > 0.0f);
+        if (vm_in) {
+            vm = fmax(vm_in[idx], 0.0f);
+        }
+        z_valid = z_ok && (vm_in == nullptr || vm >= 0.5f);
+    }
+
+    if (lock_valid) {
+        if (ltid == 0u) s_has_hole[0] = 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (in_bounds && !z_valid) s_has_hole[0] = 1u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (s_has_hole[0] == 0u) {
+            if (in_bounds && (!in_place || d_in[idx] != zm)) d_out[idx] = zm;
             return;
         }
+        if (!in_bounds) return;
+        if (z_valid) {
+            d_out[idx] = zm;
+            return;
+        }
+    } else {
+        if (!in_bounds) return;
     }
 
     float num = 0.0f;
@@ -2313,20 +2378,10 @@ kernel void chrono_ml_aniso_depth_rbsor_f32(
         }
     }
 
-    float zm = 0.0f;
-    float vm = 1.0f;
-    bool z_ok = false;
-    if (zm_in) {
-        zm = zm_in[idx];
-        z_ok = isfinite(zm) && (zm > 0.0f);
-        if (vm_in) {
-            vm = fmax(vm_in[idx], 0.0f);
-        }
-        if (z_ok && vm > 0.0f && lambda_data > 0.0f) {
-            const float lam = lambda_data * vm;
-            num = fma(lam, zm, num);
-            den += lam;
-        }
+    if (zm_in && z_ok && vm > 0.0f && lambda_data > 0.0f) {
+        const float lam = lambda_data * vm;
+        num = fma(lam, zm, num);
+        den += lam;
     }
 
     const float d0 = d_in[idx];
@@ -2337,7 +2392,7 @@ kernel void chrono_ml_aniso_depth_rbsor_f32(
         d_new = d0_ok ? fma(omega, d_gs - d0, d0) : d_gs;
     }
 
-    if (zm_in && z_ok && (vm_in == nullptr || vm >= 0.5f) && (env_abs > 0.0f || env_quad > 0.0f)) {
+    if (zm_in && z_valid && (env_abs > 0.0f || env_quad > 0.0f)) {
         const float env = fmax(fma(env_quad, zm * zm, env_abs), 0.0f);
         d_new = hs_clampf(d_new, zm - env, zm + env);
     }
@@ -2417,4 +2472,449 @@ kernel void chrono_ml_depth_normals_f32(
     n_out[idx]            = rx * inv_norm;
     n_out[hw + idx]       = ry * inv_norm;
     n_out[2ul * hw + idx] = -inv_norm;
+}
+
+inline float cml_rgb_u8_sqdist_mtl(
+    const device uchar* rgb_base,
+    ulong idx0,
+    ulong idx1)
+{
+    const ulong o0 = idx0 * 3ul;
+    const ulong o1 = idx1 * 3ul;
+    const float dr = static_cast<float>(rgb_base[o1])       - static_cast<float>(rgb_base[o0]);
+    const float dg = static_cast<float>(rgb_base[o1 + 1ul]) - static_cast<float>(rgb_base[o0 + 1ul]);
+    const float db = static_cast<float>(rgb_base[o1 + 2ul]) - static_cast<float>(rgb_base[o0 + 2ul]);
+    return fma(dr, dr, fma(dg, dg, db * db));
+}
+
+inline float cml_joint_depth_energy_mtl(
+    float z0,
+    bool ok0,
+    const device float* d_base,
+    const device float* v_base,
+    uint idx_n,
+    float d_abs_m,
+    float d_rel)
+{
+    if (!ok0) return 0.0f;
+    const float zn = d_base[idx_n];
+    const bool okn = isfinite(zn) && (zn > 0.0f) && (v_base == nullptr || v_base[idx_n] >= 0.5f);
+    if (!okn) return 0.0f;
+    const float z_ref = fmin(z0, zn);
+    const float sig = fmax(d_abs_m, d_rel * z_ref);
+    if (sig <= 1e-12f) return 0.0f;
+    const float dd = (zn - z0) / sig;
+    return dd * dd;
+}
+
+inline float cml_geo_step_cost_mtl(
+    float r0, float g0, float b0,
+    float r1, float g1, float b1,
+    float rw, float sp)
+{
+    if (rw <= 0.0f) return sp;
+    const float dr = r1 - r0;
+    const float dg = g1 - g0;
+    const float db = b1 - b0;
+    const float kInv255Sq = 1.0f / 65025.0f;
+    const float sq = fma(dr, dr, fma(dg, dg, db * db)) * kInv255Sq;
+    return fma(rw, sqrt(sq), sp);
+}
+
+// 31. O(HW) Fused uint8 RGB + Optional Joint Depth-Discontinuity Conductivities (0 B TG mem, ABI: "PPPPUUUUUUU")
+kernel void chrono_ml_aniso_depth_cond_u8_joint_f32(
+    const device uchar* rgb_u8         [[buffer(0)]],
+    const device float* depth_in       [[buffer(1)]],
+    const device float* valid_m        [[buffer(2)]],
+    device float*       out_cond       [[buffer(3)]],
+    constant uint&      B              [[buffer(4)]],
+    constant uint&      H              [[buffer(5)]],
+    constant uint&      W              [[buffer(6)]],
+    constant float&     inv_rgb_sigma2 [[buffer(7)]],
+    constant float&     d_abs_m        [[buffer(8)]],
+    constant float&     d_rel          [[buffer(9)]],
+    constant float&     min_cond       [[buffer(10)]],
+    uint3 tg_pos  [[threadgroup_position_in_grid]],
+    uint3 num_tgs [[threadgroups_per_grid]],
+    uint3 tid3    [[thread_position_in_threadgroup]],
+    uint3 tg_size [[threads_per_threadgroup]],
+    uint  tid     [[thread_index_in_threadgroup]])
+{
+    if (!rgb_u8 || !out_cond || B == 0u || H == 0u || W == 0u) return;
+    const uint hw32 = H * W;
+    uint b32 = 0u;
+    uint idx = 0u;
+    uint y = 0u;
+    uint x = 0u;
+
+    if (tg_size.y > 1u) {
+        x = tg_pos.x * tg_size.x + tid3.x;
+        y = tg_pos.y * tg_size.y + tid3.y;
+        b32 = tg_pos.z;
+        if (b32 >= B || y >= H || x >= W) return;
+        idx = y * W + x;
+    } else if (num_tgs.y > 1u) {
+        idx = tg_pos.x * 256u + tid;
+        b32 = tg_pos.y;
+        if (b32 >= B || idx >= hw32) return;
+        y = idx / W;
+        x = idx - y * W;
+    } else if (num_tgs.z > 1u) {
+        idx = tg_pos.x * 256u + tid;
+        b32 = tg_pos.z;
+        if (b32 >= B || idx >= hw32) return;
+        y = idx / W;
+        x = idx - y * W;
+    } else {
+        const ulong g = static_cast<ulong>(tg_pos.x) * 256ul + static_cast<ulong>(tid);
+        const ulong total = static_cast<ulong>(B) * static_cast<ulong>(hw32);
+        if (g >= total) return;
+        b32 = static_cast<uint>(g / static_cast<ulong>(hw32));
+        idx = static_cast<uint>(g - static_cast<ulong>(b32) * static_cast<ulong>(hw32));
+        y = idx / W;
+        x = idx - y * W;
+    }
+
+    const ulong hw = static_cast<ulong>(hw32);
+    const ulong b = static_cast<ulong>(b32);
+    const device uchar* rgb_base = rgb_u8 + b * hw * 3ul;
+    const device float* d_base   = depth_in ? (depth_in + b * hw) : nullptr;
+    const device float* v_base   = valid_m  ? (valid_m  + b * hw) : nullptr;
+    device float*       c_out    = out_cond + b * 4ul * hw;
+
+    const bool has_n = (y > 0u);
+    const bool has_s = (y + 1u < H);
+    const bool has_e = (x + 1u < W);
+    const bool has_w = (x > 0u);
+
+    const bool use_depth = (d_base != nullptr) && (d_abs_m > 0.0f || d_rel > 0.0f);
+    float z0 = 0.0f;
+    bool ok0 = false;
+    if (use_depth) {
+        z0 = d_base[idx];
+        ok0 = isfinite(z0) && (z0 > 0.0f) && (v_base == nullptr || v_base[idx] >= 0.5f);
+    }
+
+    const float rgb_scale = inv_rgb_sigma2 * (1.0f / 65025.0f);
+    const float floor_c = fmax(min_cond, 0.0f);
+
+    float cN = 0.0f;
+    if (has_n) {
+        const uint idx_n = idx - W;
+        float e = cml_rgb_u8_sqdist_mtl(rgb_base, idx, idx_n) * rgb_scale;
+        if (use_depth) e += cml_joint_depth_energy_mtl(z0, ok0, d_base, v_base, idx_n, d_abs_m, d_rel);
+        cN = fmax(exp(-e), floor_c);
+    }
+
+    float cS = 0.0f;
+    if (has_s) {
+        const uint idx_s = idx + W;
+        float e = cml_rgb_u8_sqdist_mtl(rgb_base, idx, idx_s) * rgb_scale;
+        if (use_depth) e += cml_joint_depth_energy_mtl(z0, ok0, d_base, v_base, idx_s, d_abs_m, d_rel);
+        cS = fmax(exp(-e), floor_c);
+    }
+
+    float cE = 0.0f;
+    if (has_e) {
+        const uint idx_e = idx + 1u;
+        float e = cml_rgb_u8_sqdist_mtl(rgb_base, idx, idx_e) * rgb_scale;
+        if (use_depth) e += cml_joint_depth_energy_mtl(z0, ok0, d_base, v_base, idx_e, d_abs_m, d_rel);
+        cE = fmax(exp(-e), floor_c);
+    }
+
+    float cW = 0.0f;
+    if (has_w) {
+        const uint idx_w = idx - 1u;
+        float e = cml_rgb_u8_sqdist_mtl(rgb_base, idx, idx_w) * rgb_scale;
+        if (use_depth) e += cml_joint_depth_energy_mtl(z0, ok0, d_base, v_base, idx_w, d_abs_m, d_rel);
+        cW = fmax(exp(-e), floor_c);
+    }
+
+    c_out[idx]            = cN;
+    c_out[hw + idx]       = cS;
+    c_out[2ul * hw + idx] = cE;
+    c_out[3ul * hw + idx] = cW;
+}
+
+// 32. O(HW) Coalesced Bidirectional Horizontal Geodesic Depth Scan (16,768 B TG mem, ABI: "PPPPPUUUUU")
+kernel void chrono_ml_geodesic_scan_h_f32(
+    const device float* depth_in     [[buffer(0)]],
+    const device uchar* rgb_u8       [[buffer(1)]],
+    const device float* valid_m      [[buffer(2)]],
+    device float*       out_depth    [[buffer(3)]],
+    device float*       out_cost     [[buffer(4)]],
+    constant uint&      B            [[buffer(5)]],
+    constant uint&      H            [[buffer(6)]],
+    constant uint&      W            [[buffer(7)]],
+    constant float&     rgb_weight   [[buffer(8)]],
+    constant float&     spatial_step [[buffer(9)]],
+    uint3 tg_pos [[threadgroup_position_in_grid]],
+    uint  tid    [[thread_index_in_threadgroup]])
+{
+    if (!depth_in || !out_depth || B == 0u || H == 0u || W == 0u) return;
+    const uint y = tg_pos.x;
+    const uint b32 = tg_pos.y;
+    if (y >= H || b32 >= B) return;
+
+    const uint kGeoChunk    = 1024u;
+    const uint kGeoMaxMacro = 32u;
+    const float kGeoInf     = 1e30f;
+
+    const uint lane32 = tid & 31u;
+    const uint wid32 = tid >> 5;
+
+    const ulong row_off = (static_cast<ulong>(b32) * static_cast<ulong>(H) + static_cast<ulong>(y))
+                        * static_cast<ulong>(W);
+    const device float* d_row     = depth_in + row_off;
+    const device uchar* rgb_row   = rgb_u8   ? (rgb_u8 + row_off * 3ul) : nullptr;
+    const device float* vm_row    = valid_m  ? (valid_m + row_off) : nullptr;
+    device float*       out_d_row = out_depth + row_off;
+    device float*       out_c_row = out_cost ? (out_cost + row_off) : nullptr;
+
+    const float sp     = fmax(spatial_step, 0.0f);
+    const float eff_rw = (rgb_row != nullptr) ? fmax(rgb_weight, 0.0f) : 0.0f;
+
+    threadgroup float s_dL[1024];
+    threadgroup float s_cL[1024];
+    threadgroup float s_dR[1024];
+    threadgroup float s_cR[1024];
+    threadgroup float s_rc_z[32];
+    threadgroup float s_rc_c[32];
+    threadgroup uint  s_rc_rgb[32];
+
+    const uint num_macro = (W + kGeoChunk - 1u) / kGeoChunk;
+
+    if (num_macro > 1u) {
+        if (wid32 == 1u) {
+            float cz = 0.0f;
+            float cc = kGeoInf;
+            int chas = 0;
+            float cr = 0.0f, cg = 0.0f, cb = 0.0f;
+            for (int mi = static_cast<int>(num_macro) - 1; mi >= 1; --mi) {
+                const uint m_start = static_cast<uint>(mi) * kGeoChunk;
+                const uint m_w = ((W - m_start) < kGeoChunk) ? (W - m_start) : kGeoChunk;
+                const uint n_tiles = (m_w + 31u) >> 5;
+                for (int ti = static_cast<int>(n_tiles) - 1; ti >= 0; --ti) {
+                    const uint x = m_start + static_cast<uint>(ti) * 32u + lane32;
+                    const bool in_row = (x < W);
+                    const float z_raw = in_row ? d_row[x] : 0.0f;
+                    const bool v_ok = in_row && isfinite(z_raw) && (z_raw > 0.0f)
+                                   && (vm_row == nullptr || vm_row[x] >= 0.5f);
+                    float r = 0.0f, g = 0.0f, bl = 0.0f;
+                    if (in_row && eff_rw > 0.0f) {
+                        const ulong ro = static_cast<ulong>(x) * 3ul;
+                        r  = static_cast<float>(rgb_row[ro]);
+                        g  = static_cast<float>(rgb_row[ro + 1ul]);
+                        bl = static_cast<float>(rgb_row[ro + 2ul]);
+                    }
+                    const float rn_sh = simd_shuffle_down(r, static_cast<ushort>(1));
+                    const float gn_sh = simd_shuffle_down(g, static_cast<ushort>(1));
+                    const float bn_sh = simd_shuffle_down(bl, static_cast<ushort>(1));
+                    const float rn = (lane32 == 31u) ? cr : rn_sh;
+                    const float gn = (lane32 == 31u) ? cg : gn_sh;
+                    const float bn = (lane32 == 31u) ? cb : bn_sh;
+                    const float step_r = (x + 1u < W) ? cml_geo_step_cost_mtl(r, g, bl, rn, gn, bn, eff_rw, sp) : 0.0f;
+                    float seg_c = v_ok ? 0.0f : step_r;
+                    float seg_z = v_ok ? z_raw : 0.0f;
+                    int seg_r = v_ok ? 1 : 0;
+                    for (uint off = 1u; off < 32u; off <<= 1u) {
+                        const float nc = simd_shuffle_down(seg_c, static_cast<ushort>(off));
+                        const float nz = simd_shuffle_down(seg_z, static_cast<ushort>(off));
+                        const int nr = simd_shuffle_down(seg_r, static_cast<ushort>(off));
+                        if (lane32 + off < 32u && seg_r == 0) {
+                            seg_c += nc;
+                            seg_z = nz;
+                            seg_r = nr;
+                        }
+                    }
+                    float d_R = 0.0f;
+                    float c_R = kGeoInf;
+                    int has_R = 0;
+                    if (seg_r != 0) {
+                        d_R = seg_z;
+                        c_R = seg_c;
+                        has_R = 1;
+                    } else if (chas != 0) {
+                        d_R = cz;
+                        c_R = cc + seg_c;
+                        has_R = 1;
+                    }
+                    cz   = simd_broadcast(d_R, 0);
+                    cc   = simd_broadcast(c_R, 0);
+                    chas = simd_broadcast(has_R, 0);
+                    cr   = simd_broadcast(r, 0);
+                    cg   = simd_broadcast(g, 0);
+                    cb   = simd_broadcast(bl, 0);
+                }
+                const uint slot = static_cast<uint>(mi - 1);
+                if (lane32 == 0u && slot < kGeoMaxMacro) {
+                    s_rc_z[slot] = cz;
+                    s_rc_c[slot] = cc;
+                    const uint pk = (static_cast<uint>(chas & 1) << 24)
+                                  | ((static_cast<uint>(cb) & 0xFFu) << 16)
+                                  | ((static_cast<uint>(cg) & 0xFFu) << 8)
+                                  | (static_cast<uint>(cr) & 0xFFu);
+                    s_rc_rgb[slot] = pk;
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float l_cz = 0.0f;
+    float l_cc = kGeoInf;
+    int l_chas = 0;
+    float l_cr = 0.0f, l_cg = 0.0f, l_cb = 0.0f;
+
+    for (uint m = 0u; m < num_macro; ++m) {
+        const uint m_start = m * kGeoChunk;
+        const uint m_w = ((W - m_start) < kGeoChunk) ? (W - m_start) : kGeoChunk;
+        const uint n_tiles = (m_w + 31u) >> 5;
+
+        if (wid32 == 0u) {
+            for (uint ti = 0u; ti < n_tiles; ++ti) {
+                const uint lx = ti * 32u + lane32;
+                const uint x = m_start + lx;
+                const bool in_row = (x < W);
+                const float z_raw = in_row ? d_row[x] : 0.0f;
+                const bool v_ok = in_row && isfinite(z_raw) && (z_raw > 0.0f)
+                               && (vm_row == nullptr || vm_row[x] >= 0.5f);
+                float r = 0.0f, g = 0.0f, bl = 0.0f;
+                if (in_row && eff_rw > 0.0f) {
+                    const ulong ro = static_cast<ulong>(x) * 3ul;
+                    r  = static_cast<float>(rgb_row[ro]);
+                    g  = static_cast<float>(rgb_row[ro + 1ul]);
+                    bl = static_cast<float>(rgb_row[ro + 2ul]);
+                }
+                const float rp_sh = simd_shuffle_up(r, static_cast<ushort>(1));
+                const float gp_sh = simd_shuffle_up(g, static_cast<ushort>(1));
+                const float bp_sh = simd_shuffle_up(bl, static_cast<ushort>(1));
+                const float rp = (lane32 == 0u) ? l_cr : rp_sh;
+                const float gp = (lane32 == 0u) ? l_cg : gp_sh;
+                const float bp = (lane32 == 0u) ? l_cb : bp_sh;
+                const float step_c = (in_row && x > 0u) ? cml_geo_step_cost_mtl(rp, gp, bp, r, g, bl, eff_rw, sp) : 0.0f;
+                float seg_c = v_ok ? 0.0f : step_c;
+                float seg_z = v_ok ? z_raw : 0.0f;
+                int seg_r = v_ok ? 1 : 0;
+                for (uint off = 1u; off < 32u; off <<= 1u) {
+                    const float pc = simd_shuffle_up(seg_c, static_cast<ushort>(off));
+                    const float pz = simd_shuffle_up(seg_z, static_cast<ushort>(off));
+                    const int pr = simd_shuffle_up(seg_r, static_cast<ushort>(off));
+                    if (lane32 >= off && seg_r == 0) {
+                        seg_c += pc;
+                        seg_z = pz;
+                        seg_r = pr;
+                    }
+                }
+                float d_L = 0.0f;
+                float c_L = kGeoInf;
+                int has_L = 0;
+                if (seg_r != 0) {
+                    d_L = seg_z;
+                    c_L = seg_c;
+                    has_L = 1;
+                } else if (l_chas != 0) {
+                    d_L = l_cz;
+                    c_L = l_cc + seg_c;
+                    has_L = 1;
+                }
+                if (in_row) {
+                    s_dL[lx] = d_L;
+                    s_cL[lx] = c_L;
+                }
+                l_cz   = simd_broadcast(d_L, 31);
+                l_cc   = simd_broadcast(c_L, 31);
+                l_chas = simd_broadcast(has_L, 31);
+                l_cr   = simd_broadcast(r, 31);
+                l_cg   = simd_broadcast(g, 31);
+                l_cb   = simd_broadcast(bl, 31);
+            }
+        } else {
+            float r_cz = 0.0f;
+            float r_cc = kGeoInf;
+            int r_chas = 0;
+            float r_cr = 0.0f, r_cg = 0.0f, r_cb = 0.0f;
+            if ((m + 1u < num_macro) && (m < kGeoMaxMacro)) {
+                r_cz = s_rc_z[m];
+                r_cc = s_rc_c[m];
+                const uint pk = s_rc_rgb[m];
+                r_chas = static_cast<int>((pk >> 24) & 1u);
+                r_cb   = static_cast<float>((pk >> 16) & 0xFFu);
+                r_cg   = static_cast<float>((pk >> 8) & 0xFFu);
+                r_cr   = static_cast<float>(pk & 0xFFu);
+            }
+            for (int ti = static_cast<int>(n_tiles) - 1; ti >= 0; --ti) {
+                const uint lx = static_cast<uint>(ti) * 32u + lane32;
+                const uint x = m_start + lx;
+                const bool in_row = (x < W);
+                const float z_raw = in_row ? d_row[x] : 0.0f;
+                const bool v_ok = in_row && isfinite(z_raw) && (z_raw > 0.0f)
+                               && (vm_row == nullptr || vm_row[x] >= 0.5f);
+                float r = 0.0f, g = 0.0f, bl = 0.0f;
+                if (in_row && eff_rw > 0.0f) {
+                    const ulong ro = static_cast<ulong>(x) * 3ul;
+                    r  = static_cast<float>(rgb_row[ro]);
+                    g  = static_cast<float>(rgb_row[ro + 1ul]);
+                    bl = static_cast<float>(rgb_row[ro + 2ul]);
+                }
+                const float rn_sh = simd_shuffle_down(r, static_cast<ushort>(1));
+                const float gn_sh = simd_shuffle_down(g, static_cast<ushort>(1));
+                const float bn_sh = simd_shuffle_down(bl, static_cast<ushort>(1));
+                const float rn = (lane32 == 31u) ? r_cr : rn_sh;
+                const float gn = (lane32 == 31u) ? r_cg : gn_sh;
+                const float bn = (lane32 == 31u) ? r_cb : bn_sh;
+                const float step_r = (x + 1u < W) ? cml_geo_step_cost_mtl(r, g, bl, rn, gn, bn, eff_rw, sp) : 0.0f;
+                float seg_c = v_ok ? 0.0f : step_r;
+                float seg_z = v_ok ? z_raw : 0.0f;
+                int seg_r = v_ok ? 1 : 0;
+                for (uint off = 1u; off < 32u; off <<= 1u) {
+                    const float nc = simd_shuffle_down(seg_c, static_cast<ushort>(off));
+                    const float nz = simd_shuffle_down(seg_z, static_cast<ushort>(off));
+                    const int nr = simd_shuffle_down(seg_r, static_cast<ushort>(off));
+                    if (lane32 + off < 32u && seg_r == 0) {
+                        seg_c += nc;
+                        seg_z = nz;
+                        seg_r = nr;
+                    }
+                }
+                float d_R = 0.0f;
+                float c_R = kGeoInf;
+                int has_R = 0;
+                if (seg_r != 0) {
+                    d_R = seg_z;
+                    c_R = seg_c;
+                    has_R = 1;
+                } else if (r_chas != 0) {
+                    d_R = r_cz;
+                    c_R = r_cc + seg_c;
+                    has_R = 1;
+                }
+                if (in_row) {
+                    s_dR[lx] = d_R;
+                    s_cR[lx] = c_R;
+                }
+                r_cz   = simd_broadcast(d_R, 0);
+                r_cc   = simd_broadcast(c_R, 0);
+                r_chas = simd_broadcast(has_R, 0);
+                r_cr   = simd_broadcast(r, 0);
+                r_cg   = simd_broadcast(g, 0);
+                r_cb   = simd_broadcast(bl, 0);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint lx = tid; lx < m_w; lx += 64u) {
+            const float cL = s_cL[lx];
+            const float cR = s_cR[lx];
+            const bool pick_L = (cL <= cR);
+            const float best_c = pick_L ? cL : cR;
+            const float best_d = (best_c < 0.5f * kGeoInf) ? (pick_L ? s_dL[lx] : s_dR[lx]) : 0.0f;
+            const uint x = m_start + lx;
+            out_d_row[x] = best_d;
+            if (out_c_row) out_c_row[x] = best_c;
+        }
+        if (m + 1u < num_macro) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
 }

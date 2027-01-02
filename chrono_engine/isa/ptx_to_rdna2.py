@@ -9,11 +9,12 @@ Parses real NVIDIA PTX assembly text (`.entry`, `.param`, `.reg`, `ld.param`,
 `cvt`, `setp` (signed/unsigned/fp32), `selp`, `and/or/xor.pred`, `@%p bra` with
 exact Wave32 EXEC-mask forward-diamond restoration & backward conditional loop
 masking, 1D/2D/3D grids/blocks (`%tid/%ctaid/%ntid.{x,y,z}`),
-`ld/st.global.{u8,s8,u16,f32,v2,v4}`, lazy `lgkmcnt`-batched
-`ld/st.shared.{f32,v2}` (`ds_read/write_b64`), `shfl.sync.*`, `vote.sync.ballot`,
-`bar.sync`, `ret`) into a typed IR and lowers it in strictly O(N_insns) linear
-time with per-loop-interval VGPR liveness recycling directly into AMD RDNA2
-Wave32 binary machine code + ELF64 `.hsaco` (`0 B` spills).
+`ld/st.global.{u8,s8,u16,f32,v2,v4}`, hardware `atom/red.global.{add,min,max}.{u32,s32}`
+& CAS `atom/red.global.add.f32`, lazy `lgkmcnt`-batched `ld/st.shared.{f32,v2}`
+(`ds_read/write_b64`), `shfl.sync.*`, `vote.sync.ballot`, `bar.sync`, `ret`) into a
+typed IR and lowers it in strictly O(N_insns) linear time with per-loop-interval VGPR
+liveness recycling directly into AMD RDNA2 Wave32 binary machine code + ELF64 `.hsaco`
+(`0 B` spills).
 """
 
 from __future__ import annotations
@@ -1272,55 +1273,67 @@ class _PtxToRdna2Lowerer:
         # Flush global loads before ALU / shuffle / compare / atomic / 64-bit address ops
         self._flush_vmcnt()
 
-        # Global Atomics: atom.global.add.{u32,s32,f32} & red.global.add.{u32,s32,f32}
-        if op in ("atom.global.add.u32", "atom.global.add.s32", "red.global.add.u32", "red.global.add.s32"):
-            is_red = op.startswith("red.")
-            dst_v = None if is_red else self._get_v32(ops[0])
-            addr_tok = ops[0] if is_red else ops[1]
-            val_tok = ops[1] if is_red else ops[2]
-            vpair, offset = self._parse_addr(addr_tok)
-            vdata = self._materialize_src32_to_vgpr(val_tok, self._tmp_v0)
-            self.asm.global_atomic_add_u32(vpair, vdata, vdst=dst_v, offset=offset)
-            if dst_v is not None:
-                self.asm.s_waitcnt(vmcnt=0)
-            return
-
-        if op in ("atom.global.add.f32", "red.global.add.f32"):
-            # Verified RDNA2 lock-free global_atomic_cmpswap CAS loop (matches clang++ -mcpu=gfx1032!)
-            self._flush_lgkmcnt()
-            is_red = op.startswith("red.")
-            dst_v = None if is_red else self._get_v32(ops[0])
-            addr_tok = ops[0] if is_red else ops[1]
-            val_tok = ops[1] if is_red else ops[2]
-            vpair, offset = self._parse_addr(addr_tok)
-            vadd = self._materialize_src32_to_vgpr(val_tok, self._tmp_v0)
-            # Load initial expected value into v_cas+1 (even-aligned pair _tmp_pair1 = [new, expected])
-            v_new = self._tmp_pair1
-            v_exp = self._tmp_pair1 + 1
-            self.asm.global_load_dword(v_exp, vpair, offset=offset)
-            self.asm.s_waitcnt(vmcnt=0)
-            if self._cas_saved_sgpr is None:
-                self._cas_saved_sgpr = self._alloc_sgpr(1)
-            if self._cas_done_sgpr is None:
-                self._cas_done_sgpr = self._alloc_sgpr(1)
-            s_saved = self._cas_saved_sgpr
-            s_done = self._cas_done_sgpr
-            self.asm.s_mov_b32(s_reg(s_saved), SGPR_EXEC_LO)
-            self.asm.s_mov_b32(s_reg(s_done), imm_int(0))
-            cas_lbl = f"__cas_fadd_{len(self.asm._words)}"
-            self.asm.label(cas_lbl)
-            self.asm.v_add_f32(v_new, v_reg(v_exp), vadd)
-            self.asm.global_atomic_cmpswap_u32(v_new, vpair, v_new, offset=offset)
-            self.asm.s_waitcnt(vmcnt=0)
-            self.asm.v_cmp_eq_u32_e64(SGPR_VCC_LO, v_reg(v_new), v_reg(v_exp))
-            self.asm.v_mov_b32(v_exp, v_reg(v_new))
-            self.asm.s_or_b32(s_reg(s_done), SGPR_VCC_LO, s_reg(s_done))
-            self.asm.s_andn2_b32(SGPR_EXEC_LO, SGPR_EXEC_LO, s_reg(s_done))
-            self.asm.s_cbranch_execnz(cas_lbl)
-            self.asm.s_mov_b32(SGPR_EXEC_LO, s_reg(s_saved))
-            if dst_v is not None:
-                self.asm.v_mov_b32(dst_v, v_reg(v_exp))
-            return
+        # Global Atomics: atom/red[.sem][.scope].global.{add,min,max}.{u32,s32,f32}
+        if op.startswith(("atom.", "red.")):
+            parts = op.split(".")
+            if "global" in parts and len(parts) >= 4:
+                is_red = parts[0] == "red"
+                atom_op = parts[-2]
+                atom_ty = parts[-1]
+                if atom_op in ("add", "min", "max") and atom_ty in ("u32", "s32"):
+                    dst_v = None if (is_red or ops[0].strip() == "_") else self._get_v32(ops[0])
+                    addr_tok = ops[0] if is_red else ops[1]
+                    val_tok = ops[1] if is_red else ops[2]
+                    vpair, offset = self._parse_addr(addr_tok)
+                    vdata = self._materialize_src32_to_vgpr(val_tok, self._tmp_v0)
+                    if atom_op == "add":
+                        self.asm.global_atomic_add_u32(vpair, vdata, vdst=dst_v, offset=offset)
+                    elif atom_op == "min" and atom_ty == "s32":
+                        self.asm.global_atomic_smin(vpair, vdata, vdst=dst_v, offset=offset)
+                    elif atom_op == "min" and atom_ty == "u32":
+                        self.asm.global_atomic_umin(vpair, vdata, vdst=dst_v, offset=offset)
+                    elif atom_op == "max" and atom_ty == "s32":
+                        self.asm.global_atomic_smax(vpair, vdata, vdst=dst_v, offset=offset)
+                    else:
+                        self.asm.global_atomic_umax(vpair, vdata, vdst=dst_v, offset=offset)
+                    if dst_v is not None:
+                        self.asm.s_waitcnt(vmcnt=0)
+                    return
+                if atom_op == "add" and atom_ty == "f32":
+                    # Verified RDNA2 lock-free global_atomic_cmpswap CAS loop (matches clang++ -mcpu=gfx1032!)
+                    self._flush_lgkmcnt()
+                    dst_v = None if (is_red or ops[0].strip() == "_") else self._get_v32(ops[0])
+                    addr_tok = ops[0] if is_red else ops[1]
+                    val_tok = ops[1] if is_red else ops[2]
+                    vpair, offset = self._parse_addr(addr_tok)
+                    vadd = self._materialize_src32_to_vgpr(val_tok, self._tmp_v0)
+                    # Load initial expected value into v_cas+1 (even-aligned pair _tmp_pair1 = [new, expected])
+                    v_new = self._tmp_pair1
+                    v_exp = self._tmp_pair1 + 1
+                    self.asm.global_load_dword(v_exp, vpair, offset=offset)
+                    self.asm.s_waitcnt(vmcnt=0)
+                    if self._cas_saved_sgpr is None:
+                        self._cas_saved_sgpr = self._alloc_sgpr(1)
+                    if self._cas_done_sgpr is None:
+                        self._cas_done_sgpr = self._alloc_sgpr(1)
+                    s_saved = self._cas_saved_sgpr
+                    s_done = self._cas_done_sgpr
+                    self.asm.s_mov_b32(s_reg(s_saved), SGPR_EXEC_LO)
+                    self.asm.s_mov_b32(s_reg(s_done), imm_int(0))
+                    cas_lbl = f"__cas_fadd_{len(self.asm._words)}"
+                    self.asm.label(cas_lbl)
+                    self.asm.v_add_f32(v_new, v_reg(v_exp), vadd)
+                    self.asm.global_atomic_cmpswap_u32(v_new, vpair, v_new, offset=offset)
+                    self.asm.s_waitcnt(vmcnt=0)
+                    self.asm.v_cmp_eq_u32_e64(SGPR_VCC_LO, v_reg(v_new), v_reg(v_exp))
+                    self.asm.v_mov_b32(v_exp, v_reg(v_new))
+                    self.asm.s_or_b32(s_reg(s_done), SGPR_VCC_LO, s_reg(s_done))
+                    self.asm.s_andn2_b32(SGPR_EXEC_LO, SGPR_EXEC_LO, s_reg(s_done))
+                    self.asm.s_cbranch_execnz(cas_lbl)
+                    self.asm.s_mov_b32(SGPR_EXEC_LO, s_reg(s_saved))
+                    if dst_v is not None:
+                        self.asm.v_mov_b32(dst_v, v_reg(v_exp))
+                    return
 
         # Type conversions: u64/u32, s64/s32, FP16, exact IEEE-754 RNE BF16, and int<->float
         if op in ("cvt.u64.u32", "cvt.s64.u32", "cvt.u64.s32", "cvt.s64.s32"):
@@ -1573,8 +1586,9 @@ class _PtxToRdna2Lowerer:
                 self.asm.v_and_b32(dst_v, SRC_LITERAL, v_src, literal=0x7FFFFFFF)
             return
 
-        # Integer / Bitwise 32-bit ops (incl. signed arithmetic shift right `shr.s32`)
+        # Integer / Bitwise 32-bit ops (incl. min/max.{u32,s32} & signed arithmetic shift right `shr.s32`)
         if op in ("add.u32", "add.s32", "sub.u32", "sub.s32", "mul.lo.u32", "mul.lo.s32",
+                  "min.u32", "max.u32", "min.s32", "max.s32",
                   "and.b32", "or.b32", "xor.b32", "shl.b32", "shr.u32", "shr.b32", "shr.s32"):
             dst_v = self._get_v32(ops[0])
             if op in ("mul.lo.u32", "mul.lo.s32"):
@@ -1597,6 +1611,14 @@ class _PtxToRdna2Lowerer:
                     self.asm.v_add_nc_u32(dst_v, s0, v1, literal=lit0)
                 elif op in ("sub.u32", "sub.s32"):
                     self.asm.v_sub_nc_u32(dst_v, s0, v1, literal=lit0)
+                elif op == "min.u32":
+                    self.asm.v_min_u32(dst_v, s0, v1, literal=lit0)
+                elif op == "max.u32":
+                    self.asm.v_max_u32(dst_v, s0, v1, literal=lit0)
+                elif op == "min.s32":
+                    self.asm.v_min_i32(dst_v, s0, v1, literal=lit0)
+                elif op == "max.s32":
+                    self.asm.v_max_i32(dst_v, s0, v1, literal=lit0)
                 elif op == "and.b32":
                     self.asm.v_and_b32(dst_v, s0, v1, literal=lit0)
                 elif op == "or.b32":

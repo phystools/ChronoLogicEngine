@@ -74,14 +74,14 @@ struct MetalModule {
     std::vector<MetalFunc*> funcs;
 };
 
-// Exact C-ABI argument spec for all 40 ChronoEngine kernels:
+// Exact C-ABI argument spec for all 42 ChronoEngine kernels:
 //   'P' = 8-byte device pointer (64-bit gpuAddress or 0ULL)
 //   'Q' = 8-byte uint64 scalar
 //   'U' = 4-byte uint32/int32/float scalar
 //   'B' = HsParamBatch (336 bytes, 8-byte aligned)
 const char* lookup_kernel_arg_spec(const std::string& name) {
     static const std::unordered_map<std::string, const char*> kSpecs = {
-        // ChronoEngine Pure Single-Pass Zero-Copy ML/AI Compute Kernels (30)
+        // ChronoEngine Pure Single-Pass Zero-Copy ML/AI Compute Kernels (32)
         {"chrono_ml_residual_rmsnorm_f32",          "PPPPPUUU"},
         {"chrono_ml_residual_layernorm_f32",        "PPPPPPUUU"},
         {"chrono_ml_bias_act_f32",                  "PPPUUU"},
@@ -112,6 +112,8 @@ const char* lookup_kernel_arg_spec(const std::string& name) {
         {"chrono_ml_aniso_depth_cond_f32",          "PPPUUUUU"},
         {"chrono_ml_aniso_depth_rbsor_f32",         "PPPPPUUUUUUU"},
         {"chrono_ml_depth_normals_f32",             "PPUUUUU"},
+        {"chrono_ml_aniso_depth_cond_u8_joint_f32", "PPPPUUUUUUU"},
+        {"chrono_ml_geodesic_scan_h_f32",           "PPPPPUUUUU"},
         // ChronoEngine Single-Launch Persistent Bytecode Mega-Kernel VM (1)
         {"chrono_vm_execute_f32",                   "PPUP"},
         // ChronoBLAS High-Throughput Zero-Spill GEMM & Fused-GEMM Kernels (9)

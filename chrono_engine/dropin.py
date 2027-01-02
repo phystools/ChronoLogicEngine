@@ -50,6 +50,12 @@ _VK_DEVICE_TYPE_NAMES: dict[int, str] = {
     4: "CPU",
 }
 
+CU_STREAM_DEFAULT = 0
+CU_STREAM_NON_BLOCKING = 1
+CU_MEMHOSTALLOC_PORTABLE = 0x01
+CU_MEMHOSTALLOC_DEVICEMAP = 0x02
+CU_MEMHOSTALLOC_WRITECOMBINED = 0x04
+
 
 class _ChronoShimBackendInfoC(ctypes.Structure):
     _fields_ = [
@@ -294,6 +300,13 @@ def _bind_shim_prototypes(lib: ctypes.CDLL) -> None:
     lib.cuCtxDestroy_v2.argtypes = [c_void_p]
     lib.cuCtxDestroy_v2.restype = c_int
 
+    if hasattr(lib, "cuCtxSetCurrent"):
+        lib.cuCtxSetCurrent.argtypes = [c_void_p]
+        lib.cuCtxSetCurrent.restype = c_int
+    if hasattr(lib, "cuCtxGetCurrent"):
+        lib.cuCtxGetCurrent.argtypes = [POINTER(c_void_p)]
+        lib.cuCtxGetCurrent.restype = c_int
+
     lib.cuMemAlloc_v2.argtypes = [POINTER(c_uint64), c_size_t]
     lib.cuMemAlloc_v2.restype = c_int
 
@@ -390,6 +403,10 @@ def _bind_shim_prototypes(lib: ctypes.CDLL) -> None:
     lib.chrono_shim_backend_info.argtypes = [POINTER(_ChronoShimBackendInfoC)]
     lib.chrono_shim_backend_info.restype = c_int
 
+    if hasattr(lib, "chrono_shim_backend_info_device"):
+        lib.chrono_shim_backend_info_device.argtypes = [c_int, POINTER(_ChronoShimBackendInfoC)]
+        lib.chrono_shim_backend_info_device.restype = c_int
+
     lib.chrono_shim_vulkan_probe.argtypes = [POINTER(_VulkanProbeResultC)]
     lib.chrono_shim_vulkan_probe.restype = c_int
 
@@ -436,6 +453,16 @@ def _bind_shim_prototypes(lib: ctypes.CDLL) -> None:
         lib.cuMemAllocHost_v2.restype = c_int
         lib.cuMemFreeHost.argtypes = [c_void_p]
         lib.cuMemFreeHost.restype = c_int
+    if hasattr(lib, "cuMemHostAlloc"):
+        lib.cuMemHostAlloc.argtypes = [POINTER(c_void_p), c_size_t, c_uint]
+        lib.cuMemHostAlloc.restype = c_int
+    if hasattr(lib, "cuMemHostGetDevicePointer_v2"):
+        lib.cuMemHostGetDevicePointer_v2.argtypes = [POINTER(c_uint64), c_void_p, c_uint]
+        lib.cuMemHostGetDevicePointer_v2.restype = c_int
+    elif hasattr(lib, "cuMemHostGetDevicePointer"):
+        lib.cuMemHostGetDevicePointer.argtypes = [POINTER(c_uint64), c_void_p, c_uint]
+        lib.cuMemHostGetDevicePointer.restype = c_int
+    if hasattr(lib, "cuStreamBeginCapture_v2"):
         lib.cuMemcpyHtoDAsync_v2.argtypes = [c_uint64, c_void_p, c_size_t, c_void_p]
         lib.cuMemcpyHtoDAsync_v2.restype = c_int
         lib.cuMemcpyDtoHAsync_v2.argtypes = [c_void_p, c_uint64, c_size_t, c_void_p]
@@ -502,6 +529,12 @@ class ChronoDropInShim:
 
     def cu_ctx_destroy(self, ctx: int) -> None:
         self._check(int(self.cdll.cuCtxDestroy_v2(c_void_p(ctx))), "cuCtxDestroy_v2")
+
+    def cu_ctx_set_current(self, ctx: int) -> None:
+        fn = getattr(self.cdll, "cuCtxSetCurrent", None)
+        if fn is None:
+            raise RuntimeError("ChronoDropInShim library does not export cuCtxSetCurrent; rebuild native shim.")
+        self._check(int(fn(c_void_p(ctx))), "cuCtxSetCurrent")
 
     def cu_mem_alloc(self, nbytes: int) -> int:
         dptr = c_uint64(0)
@@ -572,9 +605,13 @@ class ChronoDropInShim:
             "cuLaunchKernel",
         )
 
-    def cu_stream_create(self, flags: int = 0) -> int:
+    def cu_stream_create(self, flags: int = 1) -> int:
+        """Create a GPU stream (defaults to `CU_STREAM_NON_BLOCKING = 1`, with safe fallback to `0`)."""
         s = c_void_p(0)
-        self._check(int(self.cdll.cuStreamCreate(byref(s), c_uint(flags))), "cuStreamCreate")
+        rc = int(self.cdll.cuStreamCreate(byref(s), c_uint(flags)))
+        if rc != 0 and flags != 0:
+            rc = int(self.cdll.cuStreamCreate(byref(s), c_uint(0)))
+        self._check(rc, "cuStreamCreate")
         return int(s.value or 0)
 
     def cu_stream_destroy(self, stream: int) -> None:
@@ -612,6 +649,28 @@ class ChronoDropInShim:
         p = c_void_p(0)
         self._check(int(self.cdll.cuMemAllocHost_v2(byref(p), c_size_t(nbytes))), "cuMemAllocHost_v2")
         return int(p.value or 0)
+
+    def cu_mem_host_alloc(self, nbytes: int, flags: int = CU_MEMHOSTALLOC_DEVICEMAP) -> int:
+        """Allocate pinned/device-mapped host memory (`CU_MEMHOSTALLOC_DEVICEMAP = 0x02` / `hipHostMallocMapped`)."""
+        p = c_void_p(0)
+        fn = getattr(self.cdll, "cuMemHostAlloc", None)
+        if fn is None:
+            raise RuntimeError("ChronoDropInShim library does not export cuMemHostAlloc; rebuild native shim.")
+        self._check(int(fn(byref(p), c_size_t(nbytes), c_uint(flags))), "cuMemHostAlloc")
+        return int(p.value or 0)
+
+    def cu_mem_host_get_device_pointer(self, hptr: int, flags: int = 0) -> int:
+        """Retrieve GPU device pointer aliasing a `CU_MEMHOSTALLOC_DEVICEMAP` host allocation."""
+        dptr = c_uint64(0)
+        fn = getattr(self.cdll, "cuMemHostGetDevicePointer_v2", None) or getattr(
+            self.cdll, "cuMemHostGetDevicePointer", None
+        )
+        if fn is None:
+            raise RuntimeError(
+                "ChronoDropInShim library does not export cuMemHostGetDevicePointer_v2; rebuild native shim."
+            )
+        self._check(int(fn(byref(dptr), c_void_p(hptr), c_uint(flags))), "cuMemHostGetDevicePointer_v2")
+        return int(dptr.value)
 
     def cu_mem_free_host(self, hptr: int) -> None:
         self._check(int(self.cdll.cuMemFreeHost(c_void_p(hptr))), "cuMemFreeHost")
@@ -708,9 +767,15 @@ class ChronoDropInShim:
 
     # --- Diagnostics ---
 
-    def backend_info(self) -> ShimBackendInfo:
+    def backend_info(self, device_id: int | None = None) -> ShimBackendInfo:
         info = _ChronoShimBackendInfoC()
-        self._check(int(self.cdll.chrono_shim_backend_info(byref(info))), "chrono_shim_backend_info")
+        if device_id is not None and hasattr(self.cdll, "chrono_shim_backend_info_device"):
+            self._check(
+                int(self.cdll.chrono_shim_backend_info_device(c_int(int(device_id)), byref(info))),
+                "chrono_shim_backend_info_device",
+            )
+        else:
+            self._check(int(self.cdll.chrono_shim_backend_info(byref(info))), "chrono_shim_backend_info")
         return ShimBackendInfo(
             initialized=bool(info.initialized),
             backend=_decode_cstr(info.backend),

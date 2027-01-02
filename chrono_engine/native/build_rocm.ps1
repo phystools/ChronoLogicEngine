@@ -28,13 +28,15 @@ function Invoke-HiprtcFallback {
         [string]$SrcPath,
         [string]$OutPath,
         [string]$Arch,
-        [string]$IncDir
+        [string]$IncDir,
+        [string]$FpContract = "-ffp-contract=fast"
     )
-    Write-Host "Using in-process Python hiprtc fallback: $(Split-Path -Leaf $SrcPath) -> $(Split-Path -Leaf $OutPath) ($Arch) ..."
+    Write-Host "Using in-process Python hiprtc fallback: $(Split-Path -Leaf $SrcPath) -> $(Split-Path -Leaf $OutPath) ($Arch, $FpContract) ..."
     $tmpPy = Join-Path ([System.IO.Path]::GetTempPath()) ("chrono_hiprtc_" + [System.Guid]::NewGuid().ToString("N") + ".py")
     $pyCode = @'
 import ctypes, os, pathlib, sys
 src_p, out_p, arch, inc_d = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+fp_contract = sys.argv[5] if len(sys.argv) > 5 else ("-ffp-contract=off" if os.environ.get("CHRONO_STRICT_PARITY") == "1" else "-ffp-contract=fast")
 dll_names = ["hiprtc0604.dll", "hiprtc0602.dll", "hiprtc0601.dll", "hiprtc.dll"]
 hiprtc = None
 search = [
@@ -116,7 +118,7 @@ opts = [
     f"--gpu-architecture={arch}".encode("utf-8"),
     b"-std=c++17",
     b"-O3",
-    b"-ffp-contract=fast",
+    fp_contract.encode("utf-8"),
     b"-fno-fast-math",
     f"-I{inc_d}".encode("utf-8"),
 ]
@@ -148,18 +150,20 @@ print(f"  [hiprtc] wrote {out_p} ({code_sz.value} bytes)")
 '@
     Set-Content -Path $tmpPy -Value $pyCode -Encoding UTF8
     try {
-        & python $tmpPy $SrcPath $OutPath $Arch $IncDir
+        & python $tmpPy $SrcPath $OutPath $Arch $IncDir $FpContract
         if ($LASTEXITCODE -ne 0) { throw "hiprtc fallback failed for $OutPath" }
     } finally {
         Remove-Item -Force -ErrorAction SilentlyContinue $tmpPy
     }
 }
 
+$fpContract = if ($env:CHRONO_STRICT_PARITY -eq "1") { "-ffp-contract=off" } else { "-ffp-contract=fast" }
+
 function Compile-GpuToHsaco {
     param([string]$SrcPath, [string]$OutPath, [string]$Arch)
     if ($clang) {
         try {
-            & $clang -x hip -std=c++17 --cuda-device-only -O3 -ffp-contract=fast -fno-fast-math --offload-arch=$Arch `
+            & $clang -x hip -std=c++17 --cuda-device-only -O3 $fpContract -fno-fast-math --offload-arch=$Arch `
                 -Wall -Wextra -Wno-unused-parameter $SrcPath -o $OutPath
             if ($LASTEXITCODE -eq 0) { return }
             Write-Warning "clang++ exited with code $LASTEXITCODE; attempting in-process hiprtc fallback..."
@@ -167,12 +171,26 @@ function Compile-GpuToHsaco {
             Write-Warning "clang++ unavailable ($($_.Exception.Message)); attempting in-process hiprtc fallback..."
         }
     }
-    Invoke-HiprtcFallback -SrcPath $SrcPath -OutPath $OutPath -Arch $Arch -IncDir $dir
+    Invoke-HiprtcFallback -SrcPath $SrcPath -OutPath $OutPath -Arch $Arch -IncDir $dir -FpContract $fpContract
 }
 
-if ($clang) { Write-Host "Using ROCm clang++: $clang" } else { Write-Host "ROCm clang++ not found; will use in-process hiprtc fallback." }
+if ($clang) { Write-Host "Using ROCm clang++: $clang ($fpContract)" } else { Write-Host "ROCm clang++ not found; will use in-process hiprtc fallback ($fpContract)." }
 
-$archs = if ($env:CHRONO_ROCM_ARCHS) { $env:CHRONO_ROCM_ARCHS -split "[,\s]+" } else { @("gfx1032", "gfx1035", "gfx1103") }
+$allRocmArchs = @(
+    "gfx803", "gfx900", "gfx906", "gfx908", "gfx90a", "gfx942",
+    "gfx1010", "gfx1012", "gfx1030", "gfx1031", "gfx1032", "gfx1035", "gfx1036",
+    "gfx1100", "gfx1101", "gfx1102", "gfx1103", "gfx1150", "gfx1151",
+    "gfx1200", "gfx1201"
+)
+if ($env:CHRONO_ROCM_ARCHS) {
+    if ($env:CHRONO_ROCM_ARCHS.Trim() -ieq "all") {
+        $archs = $allRocmArchs
+    } else {
+        $archs = $env:CHRONO_ROCM_ARCHS -split "[,\s]+"
+    }
+} else {
+    $archs = @("gfx1032", "gfx1035", "gfx1103")
+}
 foreach ($arch in $archs) {
     if (-not $arch) { continue }
     Write-Host "Compiling chrono_engine_all.gpu -> chrono_engine_all_${arch}.hsaco ..."

@@ -1,7 +1,7 @@
 // gpu_blas.gpu — ChronoBLAS Silicon-Limit Zero-Spill GEMM & Fused-GEMM Suite
 // License: MITNC-1.0 (https://github.com/phystools/ChronoEngine)
 //
-// Single-source portable NVIDIA CUDA (sm_75..sm_120) + AMD ROCm HIP (gfx1032/1035/1103/gfx942).
+// Single-source portable NVIDIA CUDA (sm_60..sm_120) + AMD ROCm HIP (gfx803..gfx1201).
 // Exact 1:1 9-kernel ABI mirror in `metal/gpu_blas.metal` (Apple Silicon Metal 3/4).
 //
 // Kernels (9):
@@ -44,7 +44,14 @@ static constexpr uint32_t CBLAS_FLAG_SCALAR_EPI = (1u << 17);
 static constexpr uint32_t CBLAS_GROUP_M_SHIFT   = 8u;
 static constexpr uint32_t CBLAS_GROUP_M_MASK    = 0xFu;
 
-#if GPU_BACKEND_HIP && (defined(__GFX10__) || defined(__GFX11__) || defined(__GFX12__))
+// Strictly guard v_dot2_f32_f16 (__builtin_amdgcn_fdot2) to AMD architectures with dot2-insts!
+// Excludes Polaris (gfx803), Vega10 (gfx900), and RDNA1 (gfx1010/gfx1012 RX 5700 XT lack dot2-insts).
+#if GPU_BACKEND_HIP && ( \
+    defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || \
+    defined(__gfx940__) || defined(__gfx941__) || defined(__gfx942__) || defined(__gfx950__) || \
+    defined(__gfx1030__) || defined(__gfx1031__) || defined(__gfx1032__) || \
+    defined(__gfx1034__) || defined(__gfx1035__) || defined(__gfx1036__) || \
+    defined(__GFX11__) || defined(__GFX12__))
     #define CBLAS_HAS_RDNA_FDOT2 1
     typedef _Float16 cblas_f16x2 __attribute__((ext_vector_type(2)));
     struct alignas(16) cblas_f16x2_4 {

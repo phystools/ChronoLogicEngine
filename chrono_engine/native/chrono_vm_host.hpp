@@ -17,6 +17,12 @@
 
 namespace {
 
+thread_local std::string g_cvm_last_error;
+
+inline void cvm_set_last_error(const std::string& msg) {
+    g_cvm_last_error = msg;
+}
+
 struct ChronoVMCtx {
     std::unique_ptr<gpu_sim::GpuBackend> gpu;
     gpu_sim::GpuDeviceProfile dev_prof{};
@@ -62,14 +68,24 @@ inline void* cvm_ptr(uint64_t p) {
 
 } // namespace
 
+HS_EXPORT const char* cvm_last_error() {
+    return g_cvm_last_error.c_str();
+}
+
 HS_EXPORT void* cvm_create(const char* backend, int device_id, const char* module_path) {
-    if (!module_path || !module_path[0]) return nullptr;
+    g_cvm_last_error.clear();
+    if (!module_path || !module_path[0]) {
+        cvm_set_last_error("cvm_create: empty module_path");
+        return nullptr;
+    }
     auto ctx = std::make_unique<ChronoVMCtx>();
     std::string pref = (backend && backend[0]) ? std::string(backend) : std::string("auto");
     std::string err;
     ctx->gpu = gpu_sim::create_gpu_backend(pref, device_id, ctx->device_name, err);
     if (!ctx->gpu) {
-        std::fprintf(stderr, "[cvm_create] GPU init failed: %s\n", err.c_str());
+        std::string msg = "GPU init failed: " + err;
+        cvm_set_last_error(msg);
+        std::fprintf(stderr, "[cvm_create] %s\n", msg.c_str());
         return nullptr;
     }
     ctx->backend_name = ctx->gpu->backend_name();
@@ -77,10 +93,17 @@ HS_EXPORT void* cvm_create(const char* backend, int device_id, const char* modul
     ctx->arch_tun = gpu_sim::query_arch_tuning(ctx->dev_prof, ctx->gpu->l2_cache_bytes());
     ctx->pinned.attach(ctx->gpu.get());
 
-    if (!ctx->gpu->create_stream(ctx->owned_stream)) return nullptr;
+    if (!ctx->gpu->create_stream(ctx->owned_stream)) {
+        cvm_set_last_error("Failed to create GPU stream");
+        return nullptr;
+    }
     ctx->stream = ctx->owned_stream;
     if (!ctx->gpu->load_module(module_path, ctx->mod)) {
-        std::fprintf(stderr, "[cvm_create] Failed to load GPU module: %s\n", module_path);
+        std::string msg = std::string("Failed to load GPU module: ") + module_path;
+        const char* be = ctx->gpu->last_error();
+        if (be && be[0]) { msg += " ("; msg += be; msg += ")"; }
+        cvm_set_last_error(msg);
+        std::fprintf(stderr, "[cvm_create] %s\n", msg.c_str());
         return nullptr;
     }
     if (ctx->gpu->has_events()) {
@@ -88,10 +111,15 @@ HS_EXPORT void* cvm_create(const char* backend, int device_id, const char* modul
         ctx->gpu->event_create(ctx->ev_end);
     }
     if (!ctx->gpu->get_function(ctx->mod, "chrono_vm_execute_f32", ctx->k_vm_exec)) {
-        std::fprintf(stderr, "[cvm_create] Missing chrono_vm_execute_f32 in module: %s\n", module_path);
+        std::string msg = std::string("Missing chrono_vm_execute_f32 in module: ") + module_path;
+        const char* be = ctx->gpu->last_error();
+        if (be && be[0]) { msg += " ("; msg += be; msg += ")"; }
+        cvm_set_last_error(msg);
+        std::fprintf(stderr, "[cvm_create] %s\n", msg.c_str());
         return nullptr;
     }
     if (!ctx->gpu->malloc_dev(ctx->d_sync_scratch, 256u)) {
+        cvm_set_last_error("Failed to allocate sync_scratch");
         std::fprintf(stderr, "[cvm_create] Failed to allocate sync_scratch\n");
         return nullptr;
     }

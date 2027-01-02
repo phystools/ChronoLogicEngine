@@ -784,8 +784,10 @@ class ChronoVM:
             eff_backend.encode("utf-8"), int(device_id), str(mod_p).encode("utf-8")
         )
         if not self.handle:
+            detail = self._last_error()
+            suffix = f": {detail}" if detail else ""
             raise RuntimeError(
-                f"Failed to initialize ChronoVM on backend={eff_backend} module={mod_p}"
+                f"Failed to initialize ChronoVM on backend={eff_backend} module={mod_p}{suffix}"
             )
         self.backend_name = eff_backend
         self.module_path = mod_p
@@ -795,8 +797,21 @@ class ChronoVM:
         if arena_mb > 0:
             self.init_arena(int(arena_mb * 1024 * 1024))
 
+    def _last_error(self) -> str:
+        fn = getattr(self.lib, "cvm_last_error", None)
+        if fn is None:
+            return ""
+        try:
+            raw = fn()
+            return raw.decode("utf-8", errors="replace") if raw else ""
+        except Exception:
+            return ""
+
     def _bind_signatures(self) -> None:
         L = self.lib
+        if hasattr(L, "cvm_last_error"):
+            L.cvm_last_error.argtypes = []
+            L.cvm_last_error.restype = c_char_p
         L.cvm_create.argtypes = [c_char_p, c_int, c_char_p]
         L.cvm_create.restype = c_void_p
         L.cvm_destroy.argtypes = [c_void_p]

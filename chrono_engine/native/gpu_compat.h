@@ -1,11 +1,11 @@
-// gpu_compat.h — Single-Source Portable AMD ROCm HIP (RDNA2 ISA) + NVIDIA CUDA PTX Header
+// gpu_compat.h — Single-Source Portable AMD ROCm HIP (gfx803..gfx1201) + NVIDIA CUDA PTX (sm_60..sm_120) Header
 //
 // Compiles cleanly under BOTH:
-//   - AMD ROCm/HIP: clang++ -x hip --cuda-device-only -O3 --offload-arch=gfx1032 (RDNA2 Wave32)
-//   - NVIDIA CUDA:  nvcc --ptx -O3 -arch=sm_80..90 (Warp32)
+//   - AMD ROCm/HIP: clang++ / hiprtc -O3 (Polaris gfx803, Vega gfx900/906, CDNA gfx908..950, RDNA1..4 gfx1010..1201)
+//   - NVIDIA CUDA:  nvcc --ptx -O3 -arch=sm_60..120 (Pascal sm_60/61 through Blackwell sm_120, Warp32)
 //
 // Uses native ISA/PTX intrinsics where they beat generic C++ FP32 (FMA, rsqrt, fmin/fmax,
-// RDNA2 ds_swizzle / Wave32 shfl_xor, CUDA PTX shfl.sync).
+// AMD ds_swizzle / Wave32 & Wave64 subwarp32 shuffles, CUDA PTX warp-convergent shfl.sync).
 
 #pragma once
 
@@ -81,7 +81,7 @@
     #define GPU_SYNCTHREADS()            __syncthreads()
     #if defined(__GFX12__)
         #define GPU_LDS_BARRIER()        do { asm volatile("s_wait_dscnt 0\n\ts_barrier_signal -1\n\ts_barrier_wait -1" ::: "memory"); } while (0)
-    #elif defined(__GFX10__) || defined(__GFX11__) || defined(__GFX9__)
+    #elif defined(__GFX8__) || defined(__GFX9__) || defined(__GFX10__) || defined(__GFX11__)
         #define GPU_LDS_BARRIER()        do { asm volatile("s_waitcnt lgkmcnt(0)\n\ts_barrier" ::: "memory"); } while (0)
     #else
         #define GPU_LDS_BARRIER()        __syncthreads()
@@ -96,11 +96,16 @@
     #define GPU_SHFL_IDX32(v, src)       __shfl((v), (src), 32)
     #define GPU_SHFL_UP32(v, delta)      __shfl_up((v), (delta), 32)
     #define GPU_SHFL_DOWN32(v, delta)    __shfl_down((v), (delta), 32)
-    #define GPU_WAVE_BALLOT_U32(pred)    static_cast<uint32_t>(__ballot((pred)) & 0xFFFFFFFFull)
+    #if GPU_WAVE_SIZE == 64
+        #define GPU_WAVE_BALLOT_U32(pred) static_cast<uint32_t>((static_cast<uint64_t>(__ballot((pred))) >> (threadIdx.x & 32u)) & 0xFFFFFFFFull)
+    #else
+        #define GPU_WAVE_BALLOT_U32(pred) static_cast<uint32_t>(__ballot((pred)) & 0xFFFFFFFFull)
+    #endif
     #define GPU_WAVE_ANY(pred)           (__any((pred)) != 0)
     #define GPU_READFIRSTLANE(x)         __builtin_amdgcn_readfirstlane(x)
-    // CDNA (MI100/MI200/MI300/MI350) has high-rate FP64; RDNA1-4 consumer/APU is 1/16-1/32 rate.
-    #if defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx940__) || defined(__gfx941__) || defined(__gfx942__) || defined(__gfx950__)
+    // Vega20 (gfx906 Radeon VII/MI50) & CDNA (MI100/MI200/MI300/MI350) have high-rate FP64;
+    // Polaris (gfx803), Vega10 (gfx900), and RDNA1-4 consumer/APU are 1/16-1/32 rate.
+    #if defined(__gfx906__) || defined(__gfx908__) || defined(__gfx90a__) || defined(__gfx940__) || defined(__gfx941__) || defined(__gfx942__) || defined(__gfx950__)
         #define CHRONO_FAST_FP64 1
     #else
         #define CHRONO_FAST_FP64 0
@@ -172,15 +177,16 @@
     #define GPU_SHFL_DOWN32(v, delta)    __shfl_down_sync(0xFFFFFFFFu, (v), (delta), 32)
     #define GPU_WAVE_BALLOT_U32(pred)    __ballot_sync(0xFFFFFFFFu, (pred))
     #define GPU_WAVE_ANY(pred)           (__any_sync(0xFFFFFFFFu, (pred)) != 0)
-    // Datacenter A100/H100/B100-B300 have 1/2-rate FP64; workstation/consumer Blackwell sm_120,
-    // Ada sm_89, Ampere sm_86, and Turing sm_75 execute FP64 at 1/64 rate -> default inner reductions to FP32!
-    #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030)
+    // Datacenter P100 (sm_60), V100 (sm_70), A100 (sm_80), H100 (sm_90), B100-B300 (sm_100/103)
+    // have 1/2-rate FP64; Pascal GP102/GP104 (sm_61 GTX 1080 Ti, 1/32 FP64), Turing sm_75,
+    // Ampere sm_86, Ada sm_89, and consumer Blackwell sm_120 are 1/32-1/64 rate -> default inner reductions to FP32!
+    #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ == 600 || __CUDA_ARCH__ == 700 || __CUDA_ARCH__ == 800 || __CUDA_ARCH__ == 900 || __CUDA_ARCH__ == 1000 || __CUDA_ARCH__ == 1030)
         #define CHRONO_FAST_FP64 1
     #else
         #define CHRONO_FAST_FP64 0
     #endif
-    // On CUDA sm_70+ (Independent Thread Scheduling), ptxas automatically promotes uniform scalars to UR
-    // without requiring all 32 lanes to be active (unlike __shfl_sync(0xFFFFFFFFu, x, 0) which fails under divergence).
+    // On CUDA sm_60+, passing through (x) avoids warp-convergent __shfl_sync(0xFFFFFFFFu, x, 0) under divergence
+    // while allowing ptxas on sm_70+ (Independent Thread Scheduling) to promote uniform scalars to UR automatically.
     #define GPU_READFIRSTLANE(x)         (x)
     template <typename T>
     using gpu_gptr = T*;

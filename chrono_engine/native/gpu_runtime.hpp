@@ -83,8 +83,9 @@ inline void copy_str_field(char* dst, size_t cap, const char* src) {
 
 // HyperSim v6.0 Per-Architecture Microarchitectural Tuning Matrix:
 // Explicit silicon-level profiles for NVIDIA B100/B200/B300 (sm_100/103), RTX PRO 6000 / RTX 5090 (sm_120),
-// H100 (sm_90), RTX 4090 & L4 (sm_89), A100 (sm_80), T4 (sm_75), AMD RX 6800S (gfx1032) & RDNA3/4/CDNA,
-// and CPU Integrated GPUs (AMD 680M/780M/890M APU, Apple Silicon M1..M5 UMA, CUDA Tegra/Orin UMA).
+// H100 (sm_90), RTX 4090 & L4 (sm_89), A100/RTX 30 (sm_80/86), T4/V100 (sm_75/70), Pascal P100 & GTX 10 (sm_60/61),
+// AMD Polaris RX 580 (gfx803), Vega 10/20 (gfx900/906), CDNA (gfx908/90a/942), RDNA1 (gfx1010/1012),
+// RDNA2 (gfx103x), RDNA3/3.5/4 (gfx11xx/12xx), and CPU Integrated GPUs (680M/780M/890M/8060S APU, Apple UMA, CUDA UMA).
 struct GpuArchTuning {
     const char* arch_tag = "generic_gpu";
     uint32_t    phys_tile_envs = 4096u;
@@ -206,27 +207,76 @@ inline GpuArchTuning query_arch_tuning(const GpuDeviceProfile& p, size_t l2_byte
             t.ppo_micro_mb = (cc == 80) ? 16384u : 8192u;
             t.recommended_fp8_mode = 0;
             t.has_fast_fp64 = (cc == 80);
-        } else {
-            // NVIDIA T4 Turing (sm_75, 40 SMs, 4MB L2, 300 GB/s GDDR6, direct 2-byte FP16 TC!)
-            // 4MB L2 is smaller than 1 physics tile -> avoid splitting B=8192 (>=3.2 blks/SM) & use full-MB GEMMs!
-            t.arch_tag = "nvidia_t4_sm75";
+        } else if (cc >= 70) {
+            // NVIDIA Volta V100 (sm_70, 1/2-rate FP64) & Turing T4 / RTX 20 (sm_75, 4MB L2, FP16 TC)
+            t.arch_tag = (cc == 70) ? "nvidia_v100_sm70" : "nvidia_t4_sm75";
             t.phys_tile_envs = 16384u;
-            t.ppo_micro_mb = 0u; // 0 = use full minibatch MB (up to max_mb) for peak Turing TC efficiency
+            t.ppo_micro_mb = (cc == 70) ? 8192u : 0u; // T4 4MB L2: full minibatch MB for peak TC efficiency
             t.recommended_fp8_mode = 0;
+            t.has_fast_fp64 = (cc == 70);
+        } else if (cc == 60) {
+            // NVIDIA Tesla P100 Pascal (sm_60, 56 SMs, 4MB L2, HBM2, 1/2-rate FP64, no Tensor Cores)
+            t.arch_tag = "nvidia_p100_sm60";
+            t.phys_tile_envs = 16384u;
+            t.ppo_micro_mb = 8192u;
+            t.recommended_fp8_mode = 0;
+            t.has_fast_fp64 = true;
+        } else {
+            // NVIDIA Pascal GTX 10-series (sm_61: GP102/104/106/107, 1/32-rate FP64, no FP16 TC)
+            t.arch_tag = "nvidia_pascal_sm61";
+            t.phys_tile_envs = 8192u;
+            t.ppo_micro_mb = 0u;
+            t.recommended_fp8_mode = 0;
+            t.has_fast_fp64 = false;
         }
         t.delspg_grid_mult = 1u;
         t.prefer_graph = true;
         return t;
     }
 
-    // AMD ROCm discrete GPUs (RX 6800S RDNA2 gfx1032, RDNA3/4 gfx11/12, CDNA MI250/MI300)
-    const bool is_cdna = (std::strncmp(p.arch_name, "gfx9", 4) == 0);
-    if (is_cdna) {
+    // AMD ROCm discrete GPUs (Polaris RX 580 gfx803 -> Vega gfx900/906 -> CDNA -> RDNA1/2/3/4)
+    const bool is_polaris = (std::strncmp(p.arch_name, "gfx80", 5) == 0);
+    const bool is_vega10  = (std::strncmp(p.arch_name, "gfx900", 6) == 0);
+    const bool is_vega20  = (std::strncmp(p.arch_name, "gfx906", 6) == 0);
+    const bool is_cdna    = (std::strncmp(p.arch_name, "gfx908", 6) == 0 ||
+                             std::strncmp(p.arch_name, "gfx90a", 6) == 0 ||
+                             std::strncmp(p.arch_name, "gfx94",  5) == 0 ||
+                             std::strncmp(p.arch_name, "gfx95",  5) == 0);
+    const bool is_rdna1   = (std::strncmp(p.arch_name, "gfx101", 6) == 0);
+    if (is_polaris) {
+        // AMD Polaris RX 580/570/480 (gfx803, Wave64, no FP16 dot2/TC, 1/16 FP64)
+        t.arch_tag = "amd_polaris_gfx803_wave64";
+        t.phys_tile_envs = 4096u;
+        t.ppo_micro_mb = 4096u;
+        t.delspg_grid_mult = 1u;
+        t.has_fast_fp64 = false;
+    } else if (is_vega10) {
+        // AMD Vega 56/64 (gfx900, Wave64, no FP16 dot2/TC, 1/16 FP64)
+        t.arch_tag = "amd_vega10_gfx900_wave64";
+        t.phys_tile_envs = 8192u;
+        t.ppo_micro_mb = 8192u;
+        t.delspg_grid_mult = 1u;
+        t.has_fast_fp64 = false;
+    } else if (is_vega20) {
+        // AMD Radeon VII / Instinct MI50/MI60 (gfx906, Wave64, v_dot2_f32_f16 + fast FP64)
+        t.arch_tag = "amd_vega20_gfx906_wave64";
+        t.phys_tile_envs = 8192u;
+        t.ppo_micro_mb = 8192u;
+        t.delspg_grid_mult = 1u;
+        t.has_fast_fp64 = true;
+    } else if (is_cdna) {
         t.arch_tag = "amd_cdna_wave64";
         t.phys_tile_envs = 16384u;
         t.ppo_micro_mb = 16384u;
         t.delspg_grid_mult = 1u;
         t.has_fast_fp64 = true;
+    } else if (is_rdna1) {
+        // AMD RDNA1 RX 5700 XT / 5500 XT (gfx1010/1012, Wave32, NO FP16 dot2/TC!)
+        t.arch_tag = "amd_rdna1_gfx101x_wave32";
+        t.phys_tile_envs = 4096u;
+        t.ppo_micro_mb = 4096u;
+        t.delspg_grid_mult = 2u;
+        t.has_fast_fp64 = false;
     } else if (std::strncmp(p.arch_name, "gfx1032", 7) == 0 || std::strstr(p.device_name, "6800S") != nullptr) {
         // AMD RX 6800S (gfx1032, 16 WGP / 32 CUs, 32 MB Infinity Cache, 256 GB/s GDDR6, Wave32 DPP)
         t.arch_tag = "amd_rx_6800s_gfx1032";
@@ -343,8 +393,10 @@ class GpuBackend {
 public:
     virtual ~GpuBackend() = default;
     virtual const char* backend_name() const = 0;
+    virtual const char* last_error() const { return ""; }
     virtual bool init_device(int requested_device, std::string& out_device_name, std::string& out_err) = 0;
     virtual bool create_stream(void*& out_stream) = 0;
+    virtual bool create_stream_with_flags(void*& out_stream, unsigned int /*flags*/) { return create_stream(out_stream); }
     virtual void destroy_stream(void* stream) = 0;
     virtual bool sync_stream(void* stream) = 0;
     virtual bool flush_stream_nonblocking(void* /*stream*/) { return true; }
@@ -356,6 +408,13 @@ public:
     virtual void free_dev(void* ptr) = 0;
     virtual bool malloc_pinned(void*& ptr, size_t bytes) = 0;
     virtual void free_pinned(void* ptr) = 0;
+    virtual bool malloc_mapped(void*& /*host_ptr*/, void*& /*dev_ptr*/, size_t /*bytes*/, unsigned int /*flags*/ = 0x02u) {
+        return false;
+    }
+    virtual bool host_get_device_pointer(void* /*host_ptr*/, void*& /*out_dev_ptr*/, unsigned int /*flags*/ = 0u) {
+        return false;
+    }
+    virtual bool set_current_context() { return true; }
     virtual bool memset_async(void* dst, int val, size_t bytes, void* stream) = 0;
     virtual bool memcpy_h2d(void* dst, const void* src, size_t bytes) = 0;
     virtual bool memcpy_d2h(void* dst, const void* src, size_t bytes) = 0;
@@ -503,7 +562,9 @@ class HipBackend final : public GpuBackend {
 #endif
     GpuDeviceProfile prof_{};
     size_t l2_cache_bytes_ = 0;
+    int hip_dev_ = 0;
     std::string blas_name_ = "RDNA-fdot2";
+    std::string last_error_;
 
     using err_t = int;
     err_t (*p_init)(unsigned) = nullptr;
@@ -525,6 +586,7 @@ class HipBackend final : public GpuBackend {
     err_t (*p_free)(void*) = nullptr;
     err_t (*p_host_malloc)(void**, size_t, unsigned) = nullptr;
     err_t (*p_host_free)(void*) = nullptr;
+    err_t (*p_host_get_dev_ptr)(void**, void*, unsigned) = nullptr;
     err_t (*p_memset_async)(void*, int, size_t, void*) = nullptr;
     err_t (*p_memcpy)(void*, const void*, size_t, int) = nullptr;
     err_t (*p_memcpy_async)(void*, const void*, size_t, int, void*) = nullptr;
@@ -649,6 +711,7 @@ public:
 #endif
     }
     const char* backend_name() const override { return "rocm"; }
+    const char* last_error() const override { return last_error_.c_str(); }
     const char* blas_name() const override { return blas_name_.c_str(); }
     size_t l2_cache_bytes() const override { return l2_cache_bytes_; }
     GpuDeviceProfile device_profile() const override { return prof_; }
@@ -687,6 +750,7 @@ public:
             load_sym(p_memcpy_async, "hipMemcpyAsync") &&
             load_sym(p_launch, "hipModuleLaunchKernel");
         load_sym(p_mod_load_data, "hipModuleLoadData");
+        load_sym(p_host_get_dev_ptr, "hipHostGetDevicePointer");
         load_sym(p_stream_create_flags, "hipStreamCreateWithFlags");
         load_sym(p_get_attr, "hipDeviceGetAttribute");
         load_sym(p_runtime_get_ver, "hipRuntimeGetVersion");
@@ -749,6 +813,7 @@ public:
             }
         }
         if (p_set_dev(chosen) != 0) { out_err = "hipSetDevice failed"; return false; }
+        hip_dev_ = chosen;
         std::memset(prop_buf.data(), 0, prop_buf.size());
         if (p_get_props(prop_buf.data(), chosen) == 0) out_device_name = prop_buf.data();
         else out_device_name = "AMD HIP GPU";
@@ -772,14 +837,19 @@ public:
         }
         copy_str_field(prof_.arch_name, sizeof(prof_.arch_name), gcn_arch.c_str());
 
-        const bool is_rdna = (gcn_arch.rfind("gfx10", 0) == 0 || gcn_arch.rfind("gfx11", 0) == 0 || gcn_arch.rfind("gfx12", 0) == 0);
-        const bool is_cdna = (gcn_arch.rfind("gfx908", 0) == 0 || gcn_arch.rfind("gfx90a", 0) == 0 || gcn_arch.rfind("gfx94", 0) == 0 || gcn_arch.rfind("gfx95", 0) == 0);
+        const bool is_vega20 = (gcn_arch.rfind("gfx906", 0) == 0);
+        const bool is_rdna1  = (gcn_arch.rfind("gfx101", 0) == 0);
+        const bool is_rdna2  = (gcn_arch.rfind("gfx103", 0) == 0);
+        const bool is_rdna34 = (gcn_arch.rfind("gfx11", 0) == 0 || gcn_arch.rfind("gfx12", 0) == 0);
+        const bool is_rdna   = (is_rdna1 || is_rdna2 || is_rdna34);
+        const bool is_cdna   = (gcn_arch.rfind("gfx908", 0) == 0 || gcn_arch.rfind("gfx90a", 0) == 0 ||
+                                gcn_arch.rfind("gfx94", 0) == 0 || gcn_arch.rfind("gfx95", 0) == 0);
         prof_.wave_size = is_rdna ? 32 : 64;
         prof_.num_multiprocessors = is_cdna ? 104 : 32;
         prof_.shared_mem_per_blk = 65536;
         if (safe_rocm6_attrs) {
             int v = 0;
-            // On RDNA2/3/4 (gfx10/11/12), hipDeviceAttributeMultiprocessorCount (63) returns WGP count
+            // On RDNA1/2/3/4 (gfx10/11/12), hipDeviceAttributeMultiprocessorCount (63) returns WGP count
             // (e.g. 16 on RX 6800S, 6 on 680M); normalize to physical CU count (2 CUs/WGP) for accurate tuning!
             if (p_get_attr(&v, 63, chosen) == 0 && v > 0 && v <= 512) {
                 prof_.num_multiprocessors = (is_rdna && v <= 64) ? (v * 2) : v;
@@ -796,7 +866,8 @@ public:
         size_t fb = 0, tb = 0;
         if (get_mem_info(fb, tb)) prof_.total_vram_bytes = static_cast<uint64_t>(tb);
 
-        prof_.has_fp16_tc = (is_rdna || is_cdna) ? 1 : 0;
+        // Strictly exclude Polaris (gfx803), Vega10 (gfx900/902/90c), and RDNA1 (gfx101x): none support v_dot2_f32_f16!
+        prof_.has_fp16_tc = (is_vega20 || is_cdna || is_rdna2 || is_rdna34) ? 1 : 0;
         prof_.has_bf16_tc = (gcn_arch.rfind("gfx90a", 0) == 0 || gcn_arch.rfind("gfx94", 0) == 0 || gcn_arch.rfind("gfx95", 0) == 0) ? 1 : 0;
 
 #ifndef _WIN32
@@ -814,8 +885,10 @@ public:
 #endif
         {
             prof_.has_vendor_blas = 0;
-            if (gcn_arch.rfind("gfx11", 0) == 0 || gcn_arch.rfind("gfx12", 0) == 0) blas_name_ = "RDNA3-fdot2-FP16";
-            else if (is_rdna) blas_name_ = "RDNA2-fdot2-FP16";
+            if (gcn_arch.rfind("gfx12", 0) == 0) blas_name_ = "RDNA4-WMMA-FP16";
+            else if (gcn_arch.rfind("gfx11", 0) == 0) blas_name_ = "RDNA3-fdot2-FP16";
+            else if (is_rdna2) blas_name_ = "RDNA2-fdot2-FP16";
+            else if (is_vega20) blas_name_ = "Vega20-fdot2-FP16";
             else blas_name_ = "ROCm-FP32";
         }
         copy_str_field(prof_.blas_name, sizeof(prof_.blas_name), blas_name_.c_str());
@@ -854,7 +927,13 @@ public:
     }
 
     bool create_stream(void*& s) override {
-        if (p_stream_create_flags && p_stream_create_flags(&s, 1u /*hipStreamNonBlocking*/) == 0) return true;
+        return create_stream_with_flags(s, 1u /*hipStreamNonBlocking*/);
+    }
+    bool create_stream_with_flags(void*& s, unsigned int flags) override {
+        if (p_stream_create_flags) {
+            if (p_stream_create_flags(&s, flags) == 0) return true;
+            if (flags != 0u && p_stream_create_flags(&s, 0u) == 0) return true;
+        }
         return p_stream_create(&s) == 0;
     }
     void destroy_stream(void* s) override { if (s) p_stream_destroy(s); }
@@ -927,16 +1006,75 @@ public:
         (void)s;
         return true;
     }
-    bool load_module(const char* path, void*& m) override { return p_mod_load(&m, path) == 0; }
+    bool load_module(const char* path, void*& m) override {
+        last_error_.clear();
+        m = nullptr;
+        if (!path || !path[0]) {
+            last_error_ = "HipBackend::load_module: empty module path";
+            return false;
+        }
+        const err_t rc = p_mod_load(&m, path);
+        if (rc == 0 && m != nullptr) return true;
+        char buf[384];
+        std::snprintf(buf, sizeof(buf), "hipModuleLoad failed (hipError=%d) for '%s'", rc, path);
+        last_error_ = buf;
+        std::fprintf(stderr, "[HipBackend] %s\n", last_error_.c_str());
+        m = nullptr;
+        return false;
+    }
     bool load_module_data(const void* img, size_t /*bytes*/, void*& m) override {
-        return (p_mod_load_data != nullptr) && (img != nullptr) && (p_mod_load_data(&m, img) == 0);
+        last_error_.clear();
+        m = nullptr;
+        if (!p_mod_load_data || !img) {
+            last_error_ = "HipBackend::load_module_data: unavailable hipModuleLoadData or null image";
+            return false;
+        }
+        const err_t rc = p_mod_load_data(&m, img);
+        if (rc == 0 && m != nullptr) return true;
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "hipModuleLoadData failed (hipError=%d)", rc);
+        last_error_ = buf;
+        std::fprintf(stderr, "[HipBackend] %s\n", last_error_.c_str());
+        m = nullptr;
+        return false;
     }
     void unload_module(void* m) override { if (m) p_mod_unload(m); }
-    bool get_function(void* m, const char* name, void*& fn) override { return p_mod_get_fn(&fn, m, name) == 0; }
+    bool get_function(void* m, const char* name, void*& fn) override {
+        const err_t rc = p_mod_get_fn(&fn, m, name);
+        if (rc == 0 && fn != nullptr) return true;
+        char buf[256];
+        std::snprintf(buf, sizeof(buf), "hipModuleGetFunction failed (hipError=%d) for '%s'", rc, name ? name : "");
+        last_error_ = buf;
+        fn = nullptr;
+        return false;
+    }
     bool malloc_dev(void*& p, size_t n) override { return p_malloc(&p, n) == 0; }
     void free_dev(void* p) override { if (p) p_free(p); }
     bool malloc_pinned(void*& p, size_t n) override { return p_host_malloc(&p, n, 0) == 0; }
     void free_pinned(void* p) override { if (p) p_host_free(p); }
+    bool malloc_mapped(void*& host_ptr, void*& dev_ptr, size_t bytes, unsigned int flags = 0x02u) override {
+        host_ptr = nullptr;
+        dev_ptr = nullptr;
+        if (!p_host_malloc || bytes == 0u) return false;
+        if (p_host_malloc(&host_ptr, bytes, flags) != 0 || !host_ptr) return false;
+        if ((flags & 0x02u /*hipHostMallocMapped*/) != 0u) {
+            if (!host_get_device_pointer(host_ptr, dev_ptr, 0u)) {
+                p_host_free(host_ptr);
+                host_ptr = nullptr;
+                dev_ptr = nullptr;
+                return false;
+            }
+        }
+        return true;
+    }
+    bool host_get_device_pointer(void* host_ptr, void*& out_dev_ptr, unsigned int flags = 0u) override {
+        out_dev_ptr = nullptr;
+        if (!host_ptr || !p_host_get_dev_ptr) return false;
+        return p_host_get_dev_ptr(&out_dev_ptr, host_ptr, flags) == 0 && out_dev_ptr != nullptr;
+    }
+    bool set_current_context() override {
+        return (p_set_dev != nullptr) && (p_set_dev(hip_dev_) == 0);
+    }
     bool memset_async(void* d, int v, size_t n, void* s) override { return p_memset_async(d, v, n, s) == 0; }
     bool memcpy_h2d(void* d, const void* s, size_t n) override { return p_memcpy(d, s, n, 1) == 0; }
     bool memcpy_d2h(void* d, const void* s, size_t n) override { return p_memcpy(d, s, n, 2) == 0; }
@@ -1132,6 +1270,7 @@ class CudaBackend final : public GpuBackend {
     size_t cur_persist_l2_bytes_ = 0;
     GpuDeviceProfile prof_{};
     std::string blas_name_ = "custom";
+    std::string last_error_;
     using err_t = int;
     using devptr_t = uint64_t;
 
@@ -1197,6 +1336,7 @@ class CudaBackend final : public GpuBackend {
     err_t (*p_mem_free)(devptr_t) = nullptr;
     err_t (*p_host_alloc)(void**, size_t, unsigned) = nullptr;
     err_t (*p_host_free)(void*) = nullptr;
+    err_t (*p_host_get_dev_ptr)(devptr_t*, void*, unsigned) = nullptr;
     err_t (*p_memset_d8_async)(devptr_t, unsigned char, size_t, void*) = nullptr;
     err_t (*p_h2d)(devptr_t, const void*, size_t) = nullptr;
     err_t (*p_d2h)(void*, devptr_t, size_t) = nullptr;
@@ -1286,6 +1426,7 @@ public:
 #endif
     }
     const char* backend_name() const override { return "cuda"; }
+    const char* last_error() const override { return last_error_.c_str(); }
     GpuDeviceProfile device_profile() const override { return prof_; }
 
     bool load_library(std::string& err) {
@@ -1344,6 +1485,8 @@ public:
         (void)(load_sym(p_primary_ctx_release, "cuDevicePrimaryCtxRelease_v2") || load_sym(p_primary_ctx_release, "cuDevicePrimaryCtxRelease"));
         load_sym(p_mod_load_data, "cuModuleLoadData");
         load_sym(p_mod_load_data_ex, "cuModuleLoadDataEx");
+        (void)(load_sym(p_host_get_dev_ptr, "cuMemHostGetDevicePointer_v2") ||
+               load_sym(p_host_get_dev_ptr, "cuMemHostGetDevicePointer"));
         load_sym(p_ctx_set_limit, "cuCtxSetLimit");
         load_sym(p_stream_set_attr, "cuStreamSetAttribute");
         if (!ok) { err = "Missing required CUDA Driver API symbols"; return false; }
@@ -1428,9 +1571,12 @@ public:
             else if (cc_major_ == 9) blas_name_ = "cuBLASLt-BF16-Hopper";
             else if (cc_major_ == 8 && cc_minor_ >= 9) blas_name_ = "cuBLASLt-BF16-Ada";
             else if (cc_major_ == 8) blas_name_ = "cuBLASLt-BF16-Ampere";
-            else blas_name_ = "cuBLASLt-FP16-TC";
+            else if (cc_major_ >= 7) blas_name_ = "cuBLASLt-FP16-TC";
+            else blas_name_ = "cuBLASLt-FP32";
         } else if (blas_handle_) {
-            blas_name_ = (cc_major_ >= 8) ? "cuBLAS-BF16-TC" : "cuBLAS-FP16-TC";
+            if (cc_major_ >= 8) blas_name_ = "cuBLAS-BF16-TC";
+            else if (cc_major_ >= 7) blas_name_ = "cuBLAS-FP16-TC";
+            else blas_name_ = "cuBLAS-FP32";
         }
     }
 
@@ -1500,19 +1646,103 @@ public:
     }
 
     bool create_stream(void*& s) override {
-        if (p_stream_create(&s, 1u /*CU_STREAM_NON_BLOCKING*/) == 0) return true;
-        return p_stream_create(&s, 0u) == 0;
+        return create_stream_with_flags(s, 1u /*CU_STREAM_NON_BLOCKING*/);
+    }
+    bool create_stream_with_flags(void*& s, unsigned int flags) override {
+        if (p_stream_create(&s, flags) == 0) return true;
+        return (flags != 0u) && (p_stream_create(&s, 0u) == 0);
     }
     void destroy_stream(void* s) override { if (s) p_stream_destroy(s); }
     bool sync_stream(void* s) override { return p_stream_sync(s) == 0; }
-    bool load_module(const char* path, void*& m) override { return p_mod_load(&m, path) == 0; }
+    bool load_module(const char* path, void*& m) override {
+        last_error_.clear();
+        m = nullptr;
+        if (!path || !path[0]) {
+            last_error_ = "CudaBackend::load_module: empty module path";
+            return false;
+        }
+        std::FILE* fp = std::fopen(path, "rb");
+        if (!fp) {
+            last_error_ = std::string("CudaBackend::load_module: cannot open file: ") + path;
+            std::fprintf(stderr, "[CudaBackend] %s\n", last_error_.c_str());
+            return false;
+        }
+        if (std::fseek(fp, 0, SEEK_END) != 0) {
+            std::fclose(fp);
+            last_error_ = std::string("CudaBackend::load_module: fseek failed: ") + path;
+            std::fprintf(stderr, "[CudaBackend] %s\n", last_error_.c_str());
+            return false;
+        }
+        const long sz = std::ftell(fp);
+        std::fseek(fp, 0, SEEK_SET);
+        if (sz <= 0) {
+            std::fclose(fp);
+            last_error_ = std::string("CudaBackend::load_module: empty or unreadable file: ") + path;
+            std::fprintf(stderr, "[CudaBackend] %s\n", last_error_.c_str());
+            return false;
+        }
+        std::vector<char> buf(static_cast<size_t>(sz) + 1u, '\0');
+        const size_t nread = std::fread(buf.data(), 1u, static_cast<size_t>(sz), fp);
+        std::fclose(fp);
+        if (nread != static_cast<size_t>(sz)) {
+            last_error_ = std::string("CudaBackend::load_module: short read on file: ") + path;
+            std::fprintf(stderr, "[CudaBackend] %s\n", last_error_.c_str());
+            return false;
+        }
+        buf[static_cast<size_t>(sz)] = '\0';
+        return load_module_data(buf.data(), static_cast<size_t>(sz), m);
+    }
     bool load_module_data(const void* img, size_t /*bytes*/, void*& m) override {
-        if (!img) return false;
-        if (p_mod_load_data_ex && p_mod_load_data_ex(&m, img, 0u, nullptr, nullptr) == 0) return true;
-        return (p_mod_load_data != nullptr) && (p_mod_load_data(&m, img) == 0);
+        last_error_.clear();
+        m = nullptr;
+        if (!img) {
+            last_error_ = "CudaBackend::load_module_data: null module image";
+            return false;
+        }
+        if (p_mod_load_data_ex) {
+            std::vector<char> err_log(16384u, '\0');
+            int opts[2] = { 5 /*CU_JIT_ERROR_LOG_BUFFER*/, 6 /*CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES*/ };
+            void* opt_vals[2] = {
+                static_cast<void*>(err_log.data()),
+                reinterpret_cast<void*>(static_cast<uintptr_t>(err_log.size() - 1u))
+            };
+            const err_t rc = p_mod_load_data_ex(&m, img, 2u, opts, opt_vals);
+            if (rc == 0 && m != nullptr) return true;
+            err_log.back() = '\0';
+            char hdr[160];
+            std::snprintf(hdr, sizeof(hdr), "cuModuleLoadDataEx failed (CUresult=%d)", rc);
+            last_error_ = hdr;
+            if (err_log[0] != '\0') {
+                last_error_ += ": ";
+                last_error_ += err_log.data();
+            }
+            std::fprintf(stderr, "[CudaBackend] %s\n", last_error_.c_str());
+            m = nullptr;
+            return false;
+        }
+        if (p_mod_load_data) {
+            const err_t rc = p_mod_load_data(&m, img);
+            if (rc == 0 && m != nullptr) return true;
+            char hdr[160];
+            std::snprintf(hdr, sizeof(hdr), "cuModuleLoadData failed (CUresult=%d)", rc);
+            last_error_ = hdr;
+            std::fprintf(stderr, "[CudaBackend] %s\n", last_error_.c_str());
+            m = nullptr;
+            return false;
+        }
+        last_error_ = "CudaBackend::load_module_data: cuModuleLoadDataEx unavailable";
+        return false;
     }
     void unload_module(void* m) override { if (m) p_mod_unload(m); }
-    bool get_function(void* m, const char* name, void*& fn) override { return p_mod_get_fn(&fn, m, name) == 0; }
+    bool get_function(void* m, const char* name, void*& fn) override {
+        const err_t rc = p_mod_get_fn(&fn, m, name);
+        if (rc == 0 && fn != nullptr) return true;
+        char buf[256];
+        std::snprintf(buf, sizeof(buf), "cuModuleGetFunction failed (CUresult=%d) for '%s'", rc, name ? name : "");
+        last_error_ = buf;
+        fn = nullptr;
+        return false;
+    }
     bool malloc_dev(void*& p, size_t n) override {
         devptr_t dp = 0;
         if (p_mem_alloc(&dp, n) != 0) return false;
@@ -1522,6 +1752,32 @@ public:
     void free_dev(void* p) override { if (p) p_mem_free(reinterpret_cast<devptr_t>(p)); }
     bool malloc_pinned(void*& p, size_t n) override { return p_host_alloc(&p, n, 0) == 0; }
     void free_pinned(void* p) override { if (p) p_host_free(p); }
+    bool malloc_mapped(void*& host_ptr, void*& dev_ptr, size_t bytes, unsigned int flags = 0x02u) override {
+        host_ptr = nullptr;
+        dev_ptr = nullptr;
+        if (!p_host_alloc || bytes == 0u) return false;
+        if (p_host_alloc(&host_ptr, bytes, flags) != 0 || !host_ptr) return false;
+        if ((flags & 0x02u /*CU_MEMHOSTALLOC_DEVICEMAP*/) != 0u) {
+            if (!host_get_device_pointer(host_ptr, dev_ptr, 0u)) {
+                p_host_free(host_ptr);
+                host_ptr = nullptr;
+                dev_ptr = nullptr;
+                return false;
+            }
+        }
+        return true;
+    }
+    bool host_get_device_pointer(void* host_ptr, void*& out_dev_ptr, unsigned int flags = 0u) override {
+        out_dev_ptr = nullptr;
+        if (!host_ptr || !p_host_get_dev_ptr) return false;
+        devptr_t dp = 0;
+        if (p_host_get_dev_ptr(&dp, host_ptr, flags) != 0 || dp == 0) return false;
+        out_dev_ptr = reinterpret_cast<void*>(static_cast<uintptr_t>(dp));
+        return true;
+    }
+    bool set_current_context() override {
+        return (p_ctx_set_current != nullptr && cu_ctx_ != nullptr) && (p_ctx_set_current(cu_ctx_) == 0);
+    }
     bool memset_async(void* d, int v, size_t n, void* s) override {
         return p_memset_d8_async(reinterpret_cast<devptr_t>(d), static_cast<unsigned char>(v), n, s) == 0;
     }

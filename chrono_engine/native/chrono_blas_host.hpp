@@ -17,6 +17,12 @@
 
 namespace {
 
+thread_local std::string g_cblas_last_error;
+
+inline void cblas_set_last_error(const std::string& msg) {
+    g_cblas_last_error = msg;
+}
+
 static constexpr uint32_t CBLAS_HOST_FLAG_TRANS_A    = (1u << 3);
 static constexpr uint32_t CBLAS_HOST_FLAG_TRANS_B    = (1u << 4);
 static constexpr uint32_t CBLAS_HOST_FLAG_USE_BF16   = (1u << 5);
@@ -419,14 +425,24 @@ inline bool cblas_launch_tc_impl(
 // Exported ChronoBLAS C-ABI (`cblas_*`)
 // ============================================================================
 
+HS_EXPORT const char* cblas_last_error() {
+    return g_cblas_last_error.c_str();
+}
+
 HS_EXPORT void* cblas_create(const char* backend, int device_id, const char* module_path) {
-    if (!module_path || !module_path[0]) return nullptr;
+    g_cblas_last_error.clear();
+    if (!module_path || !module_path[0]) {
+        cblas_set_last_error("cblas_create: empty module_path");
+        return nullptr;
+    }
     auto ctx = std::make_unique<ChronoBlasCtx>();
     std::string pref = (backend && backend[0]) ? std::string(backend) : std::string("auto");
     std::string err;
     ctx->gpu = gpu_sim::create_gpu_backend(pref, device_id, ctx->device_name, err);
     if (!ctx->gpu) {
-        std::fprintf(stderr, "[cblas_create] GPU init failed: %s\n", err.c_str());
+        std::string msg = "GPU init failed: " + err;
+        cblas_set_last_error(msg);
+        std::fprintf(stderr, "[cblas_create] %s\n", msg.c_str());
         return nullptr;
     }
     ctx->backend_name = ctx->gpu->backend_name();
@@ -434,10 +450,17 @@ HS_EXPORT void* cblas_create(const char* backend, int device_id, const char* mod
     ctx->arch_tun = gpu_sim::query_arch_tuning(ctx->dev_prof, ctx->gpu->l2_cache_bytes());
     ctx->pinned.attach(ctx->gpu.get());
 
-    if (!ctx->gpu->create_stream(ctx->owned_stream)) return nullptr;
+    if (!ctx->gpu->create_stream(ctx->owned_stream)) {
+        cblas_set_last_error("Failed to create GPU stream");
+        return nullptr;
+    }
     ctx->stream = ctx->owned_stream;
     if (!ctx->gpu->load_module(module_path, ctx->mod)) {
-        std::fprintf(stderr, "[cblas_create] Failed to load ChronoBLAS GPU module: %s\n", module_path);
+        std::string msg = std::string("Failed to load ChronoBLAS GPU module: ") + module_path;
+        const char* be = ctx->gpu->last_error();
+        if (be && be[0]) { msg += " ("; msg += be; msg += ")"; }
+        cblas_set_last_error(msg);
+        std::fprintf(stderr, "[cblas_create] %s\n", msg.c_str());
         return nullptr;
     }
     if (ctx->gpu->has_events()) {
@@ -445,18 +468,27 @@ HS_EXPORT void* cblas_create(const char* backend, int device_id, const char* mod
         ctx->gpu->event_create(ctx->ev_end);
     }
 
+    auto load_k = [&](const char* kname, void*& dst) -> bool {
+        if (ctx->gpu->get_function(ctx->mod, kname, dst)) return true;
+        std::string msg = std::string("Missing ChronoBLAS kernel '") + kname + "' in module: " + module_path;
+        const char* be = ctx->gpu->last_error();
+        if (be && be[0]) { msg += " ("; msg += be; msg += ")"; }
+        cblas_set_last_error(msg);
+        std::fprintf(stderr, "[cblas_create] %s\n", msg.c_str());
+        return false;
+    };
+
     const bool ok =
-        ctx->gpu->get_function(ctx->mod, "chrono_blas_skinny_splitk_f32",          ctx->k_skinny_f32) &&
-        ctx->gpu->get_function(ctx->mod, "chrono_blas_skinny_splitk_tc_u16",       ctx->k_skinny_tc) &&
-        ctx->gpu->get_function(ctx->mod, "chrono_blas_splitk_reduce_epilogue_f32", ctx->k_splitk_reduce) &&
-        ctx->gpu->get_function(ctx->mod, "chrono_blas_sgemm_64x64_f32",            ctx->k_sgemm_64x64) &&
-        ctx->gpu->get_function(ctx->mod, "chrono_blas_sgemm_128x64_f32",           ctx->k_sgemm_128x64) &&
-        ctx->gpu->get_function(ctx->mod, "chrono_blas_hgemm_tc_128x64_u16",        ctx->k_hgemm_tc_128x64) &&
-        ctx->gpu->get_function(ctx->mod, "chrono_blas_fused_swiglu_f32",           ctx->k_swiglu_f32) &&
-        ctx->gpu->get_function(ctx->mod, "chrono_blas_fused_swiglu_tc_u16",        ctx->k_swiglu_tc) &&
-        ctx->gpu->get_function(ctx->mod, "chrono_blas_persistent_mlp2_f32",        ctx->k_mlp2_f32);
+        load_k("chrono_blas_skinny_splitk_f32",          ctx->k_skinny_f32) &&
+        load_k("chrono_blas_skinny_splitk_tc_u16",       ctx->k_skinny_tc) &&
+        load_k("chrono_blas_splitk_reduce_epilogue_f32", ctx->k_splitk_reduce) &&
+        load_k("chrono_blas_sgemm_64x64_f32",            ctx->k_sgemm_64x64) &&
+        load_k("chrono_blas_sgemm_128x64_f32",           ctx->k_sgemm_128x64) &&
+        load_k("chrono_blas_hgemm_tc_128x64_u16",        ctx->k_hgemm_tc_128x64) &&
+        load_k("chrono_blas_fused_swiglu_f32",           ctx->k_swiglu_f32) &&
+        load_k("chrono_blas_fused_swiglu_tc_u16",        ctx->k_swiglu_tc) &&
+        load_k("chrono_blas_persistent_mlp2_f32",        ctx->k_mlp2_f32);
     if (!ok) {
-        std::fprintf(stderr, "[cblas_create] Missing one or more ChronoBLAS kernels in module: %s\n", module_path);
         return nullptr;
     }
 
